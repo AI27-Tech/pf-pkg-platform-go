@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-01 17:21 — arch-test: registrar `procesamiento` en capa dominio sin aristas (DEC-159)
+
+**Resumen:** `reglas.yaml` reconoce el módulo `github.com/AI27-Tech/pf-svc-procesamiento`, creado por DEC-159 como desplegable de tracking. Queda en `layers.dominio` y con `allowed_edges` vacío: sus aristas se declaran cuando consuma clientes generados. No se tocan `composition_root` ni `restricted_edges`.
+
+**Cambios:**
+- `tools/arch-test/reglas.yaml`: agrega `procesamiento` a `layers.dominio` y `procesamiento: []` a `allowed_edges`; actualiza el comentario de cabecera para que no afirme que el servicio aún no aparece.
+
+**Archivos modificados:**
+- `tools/arch-test/reglas.yaml`
+- `CHANGELOG.md`
+
 ## 2026-11-18 13:07 — arch-test: `listarAlcances` en la arista restringida a `identidad` (DEC-149 #20, #22)
 
 **Resumen:** `reglas.yaml` documenta que `operacion`, `reportes` y `mensajeria` también leen de `identidad` el snapshot de alcance (`listarAlcances`) para reconstruir su proyección de `alcance.cambiado`. Solo cambia la regla escrita: la arista se verifica por paquete y ya estaba permitida, así que ningún consumidor cambia de resultado.
