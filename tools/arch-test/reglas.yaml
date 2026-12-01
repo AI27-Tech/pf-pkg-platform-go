@@ -3,11 +3,11 @@
 #   go run github.com/AI27-Tech/pf-pkg-platform-go/tools/arch-test@<version>
 #
 # Claves técnicas en inglés; valores de dominio (nombres de servicio) en español
-# (naming-conventions.md). Siete servicios de V1; ingest y procesamiento son V2
-# y no aparecen.
+# (naming-conventions.md). Los servicios de V1 más procesamiento, primer servicio
+# V2 de tracking; ingest aún no aparece.
 layers:
   borde: [bff]
-  dominio: [operacion]
+  dominio: [operacion, procesamiento]
   catalogo: [catalogos, identidad]
   soporte: [reportes, mensajeria, realtime]
 
@@ -21,6 +21,8 @@ allowed_edges:
   catalogos: [identidad]              # solo revocación (DEC-058)
   identidad: []
   realtime: [identidad]               # solo revocación; el resto llega por el bus
+  # Primer servicio V2 de tracking; sus aristas se declaran al consumir clientes.
+  procesamiento: []
 
 # DEC-051 / ADR 26 §4–§5: snapshot al arrancar y consulta en modo degradado.
 # DEC-149 #20 y #22 (tracer.41/.42) suman `listarAlcances`: el snapshot con
