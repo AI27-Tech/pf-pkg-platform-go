@@ -153,6 +153,26 @@ func TestBffPuedeLeerProcesamiento(t *testing.T) {
 	}
 }
 
+// TestCoreHeredaClientesDeAristasDeSusModulos: core importa transitivamente el
+// cliente de procesamiento (arista de bff) sin componerlo: pasa.
+func TestCoreHeredaClientesDeAristasDeSusModulos(t *testing.T) {
+	r := reglasDePrueba(t)
+	imports := map[string][]string{"procesamiento": {contractsClientPrefix + "procesamiento"}}
+	if p := verificarCore(imports, r); len(p) != 0 {
+		t.Errorf("core con cliente de procesamiento (arista de bff) debería pasar; %v", p)
+	}
+}
+
+// TestCoreRechazaClienteAjenoAlGrafoCompuesto: realtime no es módulo compuesto
+// ni arista de ninguno de ellos: falla.
+func TestCoreRechazaClienteAjenoAlGrafoCompuesto(t *testing.T) {
+	r := reglasDePrueba(t)
+	imports := map[string][]string{"realtime": {contractsClientPrefix + "realtime"}}
+	if p := verificarCore(imports, r); !contiene(p, "realtime") {
+		t.Errorf("core importando el cliente de realtime debería fallar; %v", p)
+	}
+}
+
 // TestGrafoDeclaradoEsAciclico: el reglas.yaml embebido no debe tener ciclos.
 func TestGrafoDeclaradoEsAciclico(t *testing.T) {
 	if p := verificarAciclico(reglasDePrueba(t)); len(p) != 0 {

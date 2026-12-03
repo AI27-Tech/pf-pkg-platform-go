@@ -47,8 +47,12 @@ restricted_edges:
 # un módulo de dominio ni una arista de llamada.
 shared_packages: [estados, eventos, roles, registro]
 
-# 00-indice.md regla 1 y DEC-050 §2: la raíz de composición importa EXACTAMENTE
-# los módulos que compone. mensajeria entra cuando core lo co-ubica para resolver
+# 00-indice.md regla 1 y DEC-050 §2: la raíz de composición compone EXACTAMENTE
+# estos módulos (`requires_exactly`). Los clientes generados que core importa
+# pueden ser los de esos módulos o los de sus aristas declaradas: core los hereda
+# transitivamente (p. ej. bff → procesamiento) sin componer ese servicio, y cada
+# módulo ya verifica en su repo que solo importa sus aristas. Cualquier otro
+# cliente falla. mensajeria entra cuando core lo co-ubica para resolver
 # la arista bff→mensajeria en proceso (E7): el cliente de mensajeria llega al
 # grafo de imports de core a través de bff (su MensajeriaPort), y core ahora sí
 # construye el módulo mensajeria y cablea bff.Deps.Mensajeria.
