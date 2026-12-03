@@ -141,6 +141,18 @@ func TestPaquetesCompartidosNoSonAristas(t *testing.T) {
 	}
 }
 
+// TestBffPuedeLeerProcesamiento: DEC-159 corte C declara la arista síncrona
+// bff → procesamiento; procesamiento no consume clientes.
+func TestBffPuedeLeerProcesamiento(t *testing.T) {
+	r := reglasDePrueba(t)
+	if !r.aristasPermitidas("bff")["procesamiento"] {
+		t.Error("bff debería tener permitida la arista a procesamiento")
+	}
+	if n := len(r.aristasPermitidas("procesamiento")); n != 0 {
+		t.Errorf("procesamiento no debería consumir clientes; aristas = %d", n)
+	}
+}
+
 // TestGrafoDeclaradoEsAciclico: el reglas.yaml embebido no debe tener ciclos.
 func TestGrafoDeclaradoEsAciclico(t *testing.T) {
 	if p := verificarAciclico(reglasDePrueba(t)); len(p) != 0 {

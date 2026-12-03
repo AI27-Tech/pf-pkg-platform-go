@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2026-12-03 11:51 — arch-test: arista síncrona `bff` → `procesamiento` (DEC-159, corte C)
+
+**Resumen:** `reglas.yaml` permite que `bff` importe el cliente generado de `procesamiento`. El bff lee posiciones por HTTP porque tracking es un desplegable aparte. `procesamiento` sigue sin consumir clientes y `composition_root` no cambia (core no compone procesamiento). El grafo sigue acíclico.
+
+**Cambios:**
+- `tools/arch-test/reglas.yaml`: agrega `procesamiento` a `allowed_edges.bff` con comentario; ajusta los comentarios de cabecera y de `procesamiento: []`.
+- `tools/arch-test/verificar_test.go`: `TestBffPuedeLeerProcesamiento` fija la arista permitida y que `procesamiento` no tiene aristas.
+
+**Archivos modificados:**
+- `tools/arch-test/reglas.yaml`
+- `tools/arch-test/verificar_test.go`
+- `CHANGELOG.md`
+
 ## 2026-12-01 17:21 — arch-test: registrar `procesamiento` en capa dominio sin aristas (DEC-159)
 
 **Resumen:** `reglas.yaml` reconoce el módulo `github.com/AI27-Tech/pf-svc-procesamiento`, creado por DEC-159 como desplegable de tracking. Queda en `layers.dominio` y con `allowed_edges` vacío: sus aristas se declaran cuando consuma clientes generados. No se tocan `composition_root` ni `restricted_edges`.
