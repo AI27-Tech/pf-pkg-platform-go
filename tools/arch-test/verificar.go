@@ -168,20 +168,25 @@ func importsDeClientes(dir string, compartidos map[string]bool) (map[string][]st
 	return resultado, nil
 }
 
-// verificarCore comprueba que la raíz importa EXACTAMENTE los módulos declarados.
+// verificarCore comprueba los clientes que importa la raíz. Es válido el cliente
+// de un módulo que core compone (requires_exactly) o el de una arista declarada
+// (allowed_edges) de alguno de esos módulos. `go list -deps` hace que core herede
+// transitivamente los clientes que sus módulos importan (p. ej. bff → procesamiento)
+// sin componer ese servicio: cada módulo ya verifica en su propio repo que solo
+// importa sus aristas declaradas. Cualquier otro cliente es una violación.
 func verificarCore(imports map[string][]string, r *Reglas) []string {
 	var problemas []string
-	esperado := map[string]bool{}
+	permitido := map[string]bool{}
 	for _, m := range r.CompositionRoot.RequiresExactly {
-		esperado[m] = true
+		permitido[m] = true
+		for _, dst := range r.AllowedEdges[m] {
+			permitido[dst] = true
+		}
 	}
-	// Los clientes generados que importa core son la unión de las aristas entre
-	// los módulos; no se exige que importe el cliente de cada uno, pero sí que no
-	// importe el cliente de un servicio ajeno al conjunto compuesto.
 	for dst := range imports {
-		if !esperado[dst] {
+		if !permitido[dst] {
 			problemas = append(problemas, fmt.Sprintf(
-				"pf-svc-core importa el cliente de %q, que no está entre los módulos que compone (%s)",
+				"pf-svc-core importa el cliente de %q, que no es un módulo que compone ni una arista declarada de ellos (%s)",
 				dst, strings.Join(r.CompositionRoot.RequiresExactly, ", ")))
 		}
 	}

@@ -4,7 +4,8 @@
 #
 # Claves técnicas en inglés; valores de dominio (nombres de servicio) en español
 # (naming-conventions.md). Los servicios de V1 más procesamiento, primer servicio
-# V2 de tracking; ingest aún no aparece.
+# V2 de tracking; ingest aún no aparece. procesamiento ya tiene un consumidor
+# síncrono: bff.
 layers:
   borde: [bff]
   dominio: [operacion, procesamiento]
@@ -14,7 +15,8 @@ layers:
 # Aristas síncronas permitidas = paquetes generados de api-client-go que el
 # consumidor puede importar.
 allowed_edges:
-  bff: [operacion, catalogos, identidad, reportes, mensajeria]
+  # procesamiento: DEC-159 corte C, el bff lee posiciones por HTTP porque tracking es otro desplegable.
+  bff: [operacion, catalogos, identidad, reportes, mensajeria, procesamiento]
   operacion: [catalogos, identidad]   # identidad: revocación y snapshot de alcance (restricted_edges)
   reportes: [catalogos, identidad]    # identidad: revocación y snapshot de alcance
   mensajeria: [catalogos, identidad]  # identidad: revocación y snapshot de alcance
@@ -45,8 +47,12 @@ restricted_edges:
 # un módulo de dominio ni una arista de llamada.
 shared_packages: [estados, eventos, roles, registro]
 
-# 00-indice.md regla 1 y DEC-050 §2: la raíz de composición importa EXACTAMENTE
-# los módulos que compone. mensajeria entra cuando core lo co-ubica para resolver
+# 00-indice.md regla 1 y DEC-050 §2: la raíz de composición compone EXACTAMENTE
+# estos módulos (`requires_exactly`). Los clientes generados que core importa
+# pueden ser los de esos módulos o los de sus aristas declaradas: core los hereda
+# transitivamente (p. ej. bff → procesamiento) sin componer ese servicio, y cada
+# módulo ya verifica en su repo que solo importa sus aristas. Cualquier otro
+# cliente falla. mensajeria entra cuando core lo co-ubica para resolver
 # la arista bff→mensajeria en proceso (E7): el cliente de mensajeria llega al
 # grafo de imports de core a través de bff (su MensajeriaPort), y core ahora sí
 # construye el módulo mensajeria y cablea bff.Deps.Mensajeria.
