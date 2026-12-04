@@ -257,8 +257,12 @@ func TestAplicarLockTimeoutRevierteElModulo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 0002_0nueva corre antes del 0002_grants (que se bloquea en el REVOKE sobre t1).
-	roto := moduloTx(map[string]string{"0002_0nueva.sql": `CREATE TABLE mig_tx.nueva (id int);`})
+	// 0002_0nueva crea una tabla y 0002_1alter se bloquea en t1: ALTER TABLE pide
+	// ACCESS EXCLUSIVE en toda versión (el REVOKE no espera el lock en Postgres 16).
+	roto := moduloTx(map[string]string{
+		"0002_0nueva.sql": `CREATE TABLE mig_tx.nueva (id int);`,
+		"0002_1alter.sql": `ALTER TABLE mig_tx.t1 ADD COLUMN IF NOT EXISTS extra int;`,
+	})
 	inicio := time.Now()
 	err = migrate.Aplicar(ctx, roto, resolver)
 	if err == nil || !strings.Contains(err.Error(), "lock timeout") {
