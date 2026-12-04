@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## 2026-12-04 10:55 — migrate: un módulo se aplica en una transacción bajo advisory lock (DT-37)
+
+**Resumen:** `migrate.Aplicar` ya no ejecuta cada `.sql` en su propia transacción. Abre una transacción por módulo, toma `pg_advisory_xact_lock` y aplica en ella todos los archivos de todos los esquemas (las dos fases de ADR 33 no cambian). Si un archivo falla, el módulo entero hace rollback. Con eso, el `REVOKE ALL ON ALL TABLES` de cada `0002_grants.sql` ya no se ve ni se persiste sin los grants de los archivos posteriores, y dos corridas simultáneas se serializan en vez de fallar con `tuple concurrently updated`.
+
+**Compatibilidad:** las firmas públicas (`Aplicar`, `Modulo`, `Esquema`, `Ejecutor`, `ResolverEjecutor`) no cambian; los servicios solo suben el pin. Cambia el contrato de comportamiento: el `Ejecutor` debe poder iniciar una transacción (`Begin`, como `*pgx.Conn` y `*pgxpool.Pool`) y el resolver debe devolver el mismo ejecutor para todos los esquemas del módulo; si no, `Aplicar` falla antes de tocar la base. Los tres consumidores (`core`, `mensajeria`, `procesamiento`) devuelven una sola conexión. El lock de `cmd/migrate` de procesamiento (748230) pasa a sobrar. Los `.sql` no pueden llevar `CREATE INDEX CONCURRENTLY`, `VACUUM` ni su propio `BEGIN/COMMIT`; ninguno de los 84 archivos de `repos/*/migrations` lo hace.
+
+**Cambios:**
+- `migrate/migrate.go`: transacción única, `pg_advisory_xact_lock` (clave `0x4149323744543337`), rechazo de ejecutores distintos o sin `Begin`, rollback con contexto no cancelable.
+- `migrate/migrate_test.go`: el espía implementa `Begin`; pruebas de ciclo begin/lock/commit, rollback, ejecutores distintos y ejecutor sin `Begin`.
+- `migrate/migrate_transaccion_integration_test.go`: contra Postgres, estado intermedio observado desde otra conexión, rollback total y 8 corridas concurrentes en 6 rondas (se saltan sin `PLATFORM_GO_TEST_DB`).
+- `migrate/migrate_integration_test.go`: usa la conexión directamente en lugar del adaptador `connEjecutor`, que ocultaba `Begin`.
+
+**Ajustes por revisión (PR #53):**
+- `lock_timeout` fijo de 10 s (`SET LOCAL`, justo tras el advisory lock, no configurable): si un lock de tabla no se obtiene a tiempo, el módulo revierte completo y reintentar es seguro. La transacción retiene los locks de tabla hasta el COMMIT, así que conviene migrar en ventana de poco tráfico.
+- El error de "ejecutores distintos" sugiere resolver todos los roles a un mismo ejecutor (una conexión admin). `mismoEjecutor` ya no entra en pánico con ejecutores cuyo `==` no es válido (se tratan como distintos).
+- Pruebas: el resolver recibe el `Rol` de cada esquema; contención de lock con rollback total; ejecutor no comparable.
+- **Límite conocido:** el `ALTER ROLE ... SET search_path` que hacen core y mensajeria fuera de `Aplicar` NO queda bajo el lock; dos corridas simultáneas pueden chocar con `tuple concurrently updated`. Lo resolverán los consumidores al subir el pin.
+
+**Archivos modificados:**
+- `migrate/migrate.go`
+- `migrate/migrate_test.go`
+- `migrate/migrate_integration_test.go`
+- `migrate/migrate_transaccion_integration_test.go`
+- `CHANGELOG.md`
+
 ## 2026-12-03 11:51 — arch-test: arista síncrona `bff` → `procesamiento` (DEC-159, corte C)
 
 **Resumen:** `reglas.yaml` permite que `bff` importe el cliente generado de `procesamiento`. El bff lee posiciones por HTTP porque tracking es un desplegable aparte. `procesamiento` sigue sin consumir clientes y `requires_exactly` no cambia (core no compone procesamiento). El grafo sigue acíclico.
