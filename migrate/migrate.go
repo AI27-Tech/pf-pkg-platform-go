@@ -19,17 +19,43 @@
 // roles, tablas), luego el resto de cada uno (grants y migraciones posteriores).
 // Para un módulo de un esquema las dos fases dan el mismo resultado que el orden
 // secuencial, así que la regla es uniforme.
+//
+// Una transacción y un lock por módulo (DT-37). Los 0002_grants.sql de los
+// servicios hacen REVOKE ALL ON ALL TABLES y solo re-otorgan las tablas del 0001;
+// las tablas posteriores recuperan su grant en un archivo posterior. Si cada
+// archivo fuera su propia transacción, entre ambos el servicio vería
+// "permission denied" y una corrida cortada a la mitad dejaría los grants
+// perdidos. Por eso Aplicar abre UNA transacción, toma un pg_advisory_xact_lock
+// (dos corridas simultáneas se serializan en vez de fallar con "tuple
+// concurrently updated") y aplica en ella todos los archivos del módulo: o queda
+// todo o no queda nada.
 package migrate
 
 import (
 	"context"
 	"fmt"
 	"io/fs"
+	"reflect"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// claveLock es la clave del advisory lock que serializa las corridas de Aplicar.
+// Es el ASCII de "AI27DT37". Las pruebas de los servicios usan claves propias
+// (727224..748230); esta no coincide con ninguna, porque sostienen su lock
+// mientras corren el bootstrap.
+const claveLock int64 = 0x4149323744543337
+
+// iniciador lo cumplen *pgx.Conn, *pgxpool.Pool y pgx.Tx (en este caso Begin abre
+// un savepoint). Aplicar lo exige para poder aplicar el módulo en una sola
+// transacción.
+type iniciador interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
 
 // Ejecutor ejecuta una sentencia SQL. Lo cumple *pgxpool.Pool y pgx.Conn/Tx sin
 // adaptador (su Exec tiene esta firma). El aplicador lo recibe ya resuelto para
@@ -72,6 +98,15 @@ type ResolverEjecutor func(rol string) (Ejecutor, error)
 // su rol dueño. Es idempotente en la medida en que lo sean los .sql (los de AI27
 // usan IF NOT EXISTS / CREATE OR REPLACE y guardas de rol): reaplicar no debe
 // fallar ni duplicar efecto.
+//
+// Todo el módulo se aplica en una transacción, bajo un advisory lock (ver doc del
+// paquete): si un archivo falla, se revierte el módulo entero. Por eso el
+// Ejecutor debe poder iniciar una transacción (Begin, como *pgx.Conn y
+// *pgxpool.Pool) y el resolver debe devolver el MISMO Ejecutor para todos los
+// esquemas del módulo; con ejecutores distintos (conexiones distintas) no hay una
+// transacción posible y Aplicar falla antes de tocar la base. Los .sql no pueden
+// llevar sentencias que Postgres rechaza dentro de una transacción (CREATE INDEX
+// CONCURRENTLY, VACUUM, ...) ni sus propios BEGIN/COMMIT.
 func Aplicar(ctx context.Context, m Modulo, resolver ResolverEjecutor) error {
 	if len(m.Esquemas) == 0 {
 		return fmt.Errorf("migrate: módulo %q sin esquemas", m.Nombre)
@@ -80,11 +115,6 @@ func Aplicar(ctx context.Context, m Modulo, resolver ResolverEjecutor) error {
 	// Resolver y validar los archivos de cada esquema por adelantado: si algo
 	// falta (un esquema vacío, un rol sin ejecutor), se falla antes de aplicar
 	// nada, no a mitad de camino dejando la base a medias.
-	type esquemaResuelto struct {
-		esq      Esquema
-		archivos []string // ordenados por nombre
-		ej       Ejecutor
-	}
 	resueltos := make([]esquemaResuelto, 0, len(m.Esquemas))
 	for _, e := range m.Esquemas {
 		archivos, err := archivosDe(e.FS, e.Dir)
@@ -104,25 +134,75 @@ func Aplicar(ctx context.Context, m Modulo, resolver ResolverEjecutor) error {
 		resueltos = append(resueltos, esquemaResuelto{esq: e, archivos: archivos, ej: ej})
 	}
 
+	ej := resueltos[0].ej
+	for _, r := range resueltos[1:] {
+		if !mismoEjecutor(ej, r.ej) {
+			return fmt.Errorf("migrate: módulo %q: los roles %q y %q resuelven a ejecutores distintos; el módulo se aplica en una sola transacción y necesita un único ejecutor",
+				m.Nombre, resueltos[0].esq.Rol, r.esq.Rol)
+		}
+	}
+	ini, ok := ej.(iniciador)
+	if !ok {
+		return fmt.Errorf("migrate: módulo %q: el ejecutor %T no puede iniciar una transacción (necesita Begin, como *pgx.Conn o *pgxpool.Pool)", m.Nombre, ej)
+	}
+
+	tx, err := ini.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("migrate: módulo %q: iniciar transacción: %w", m.Nombre, err)
+	}
+	if err := aplicarFases(ctx, tx, m.Nombre, resueltos); err != nil {
+		// Aunque ctx esté cancelado, el rollback debe llegar a la base.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rctx)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("migrate: módulo %q: confirmar transacción: %w", m.Nombre, err)
+	}
+	return nil
+}
+
+// esquemaResuelto es un esquema con sus archivos (ordenados por nombre) y el
+// ejecutor que su rol resolvió.
+type esquemaResuelto struct {
+	esq      Esquema
+	archivos []string
+	ej       Ejecutor
+}
+
+// aplicarFases toma el advisory lock y aplica las dos fases sobre tx. El lock
+// es de transacción: se libera solo al confirmar o revertir.
+func aplicarFases(ctx context.Context, tx Ejecutor, modulo string, rs []esquemaResuelto) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", claveLock); err != nil {
+		return fmt.Errorf("migrate: módulo %q: tomar el lock de migración: %w", modulo, err)
+	}
+
 	// Fase 1: el primer archivo (estructura: esquema, rol, tablas) de cada
 	// esquema, en el orden del módulo.
-	for _, r := range resueltos {
-		if err := aplicarArchivo(ctx, r.ej, r.esq, r.archivos[0]); err != nil {
+	for _, r := range rs {
+		if err := aplicarArchivo(ctx, tx, r.esq, r.archivos[0]); err != nil {
 			return err
 		}
 	}
 
 	// Fase 2: el resto de cada esquema (grants cruzados y migraciones
 	// posteriores), en el mismo orden.
-	for _, r := range resueltos {
+	for _, r := range rs {
 		for _, nombre := range r.archivos[1:] {
-			if err := aplicarArchivo(ctx, r.ej, r.esq, nombre); err != nil {
+			if err := aplicarArchivo(ctx, tx, r.esq, nombre); err != nil {
 				return err
 			}
 		}
 	}
-
 	return nil
+}
+
+// mismoEjecutor dice si a y b son el mismo ejecutor (misma conexión o pool). Un
+// tipo no comparable (== entraría en pánico) se trata como distinto.
+func mismoEjecutor(a, b Ejecutor) bool {
+	ta := reflect.TypeOf(a)
+	return ta == reflect.TypeOf(b) && ta.Comparable() && a == b
 }
 
 // aplicarArchivo lee un .sql del FS del esquema y lo ejecuta como una sola

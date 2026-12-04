@@ -8,16 +8,7 @@ import (
 
 	"github.com/AI27-Tech/pf-pkg-platform-go/internal/dbtest"
 	"github.com/AI27-Tech/pf-pkg-platform-go/migrate"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
-
-// connEjecutor adapta una *pgx.Conn a migrate.Ejecutor (Exec coincide en firma).
-type connEjecutor struct{ c *pgx.Conn }
-
-func (e connEjecutor) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	return e.c.Exec(ctx, sql, args...)
-}
 
 // TestAplicarContraPostgres ejerce el aplicador contra Postgres real con SQL que
 // reproduce el patrón que obliga las dos fases: el esquema `b` otorga, en su
@@ -88,7 +79,7 @@ func TestAplicarContraPostgres(t *testing.T) {
 
 	// Todo se aplica con la conexión admin (credencial de bootstrap).
 	resolver := func(rol string) (migrate.Ejecutor, error) {
-		return connEjecutor{c: admin}, nil
+		return admin, nil
 	}
 
 	if err := migrate.Aplicar(ctx, m, resolver); err != nil {
