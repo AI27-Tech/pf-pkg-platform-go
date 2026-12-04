@@ -45,6 +45,10 @@ func (t txEspia) Exec(ctx context.Context, sql string, args ...any) (pgconn.Comm
 		t.e.evento("lock")
 		return pgconn.CommandTag{}, nil
 	}
+	if sql == sqlLockTimeout {
+		t.e.evento("timeout")
+		return pgconn.CommandTag{}, nil
+	}
 	return t.e.Exec(ctx, sql, args...)
 }
 func (t txEspia) Commit(context.Context) error   { t.e.evento("commit"); return nil }
@@ -213,8 +217,8 @@ func TestTransaccionUnicaConLock(t *testing.T) {
 	if err := Aplicar(context.Background(), m, func(string) (Ejecutor, error) { return ej, nil }); err != nil {
 		t.Fatalf("Aplicar: %v", err)
 	}
-	if got := strings.Join(eventos, ","); got != "begin,lock,commit" {
-		t.Errorf("eventos = %s, se esperaba begin,lock,commit", got)
+	if got := strings.Join(eventos, ","); got != "begin,lock,timeout,commit" {
+		t.Errorf("eventos = %s, se esperaba begin,lock,timeout,commit", got)
 	}
 	if len(aplicadas) != 7 {
 		t.Errorf("se aplicaron %d archivos, se esperaban 7", len(aplicadas))
@@ -231,8 +235,8 @@ func TestFalloHaceRollbackYNoConfirma(t *testing.T) {
 	if err := Aplicar(context.Background(), m, func(string) (Ejecutor, error) { return ej, nil }); err == nil {
 		t.Fatal("se esperaba error")
 	}
-	if got := strings.Join(eventos, ","); got != "begin,lock,rollback" {
-		t.Errorf("eventos = %s, se esperaba begin,lock,rollback", got)
+	if got := strings.Join(eventos, ","); got != "begin,lock,timeout,rollback" {
+		t.Errorf("eventos = %s, se esperaba begin,lock,timeout,rollback", got)
 	}
 }
 
@@ -246,8 +250,8 @@ func TestEjecutoresDistintosFallaAntesDeTocarLaBase(t *testing.T) {
 		return ejecutorEspia{rol: rol, aplicadas: &aplicadas, eventos: &eventos}, nil
 	}
 	err := Aplicar(context.Background(), m, resolver)
-	if err == nil || !strings.Contains(err.Error(), "ejecutores distintos") {
-		t.Fatalf("se esperaba error por ejecutores distintos, vino: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "ejecutores distintos") || !strings.Contains(err.Error(), "mismo ejecutor") {
+		t.Fatalf("se esperaba error por ejecutores distintos con la sugerencia, vino: %v", err)
 	}
 	if len(eventos) != 0 || len(aplicadas) != 0 {
 		t.Errorf("no debió tocar la base: eventos=%v aplicadas=%v", eventos, aplicadas)
@@ -268,4 +272,47 @@ type soloExec struct{}
 
 func (soloExec) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
 	return pgconn.CommandTag{}, nil
+}
+
+// ejecutorNoComparable es "comparable" para reflect (struct) pero == entra en
+// pánico porque el campo any guarda un slice.
+type ejecutorNoComparable struct{ x any }
+
+func (ejecutorNoComparable) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+
+// TestEjecutorNoComparableNoEntraEnPanico: se rechaza como "distintos", sin pánico.
+func TestEjecutorNoComparableNoEntraEnPanico(t *testing.T) {
+	m, _ := moduloOperacionFalso()
+	ej := ejecutorNoComparable{x: []int{1}}
+	err := Aplicar(context.Background(), m, func(string) (Ejecutor, error) { return ej, nil })
+	if err == nil || !strings.Contains(err.Error(), "ejecutores distintos") {
+		t.Fatalf("se esperaba error por ejecutores distintos, vino: %v", err)
+	}
+}
+
+// TestResolverRecibeElRolDeCadaEsquema: el resolver se invoca con el Rol de cada
+// esquema, en el orden del módulo.
+func TestResolverRecibeElRolDeCadaEsquema(t *testing.T) {
+	casos := map[string][]string{"operacion": {"op_viajes", "op_bitacora", "op_asignacion"}}
+	m, _ := moduloOperacionFalso()
+	un := Modulo{Nombre: "reportes", Esquemas: []Esquema{
+		{Nombre: "reportes", Rol: "svc_reportes", FS: fstest.MapFS{"reportes/0001_init.sql": {Data: []byte("r")}}, Dir: "reportes"},
+	}}
+	casos["reportes"] = []string{"svc_reportes"}
+	for _, mod := range []Modulo{m, un} {
+		var roles []string
+		var aplicadas []aplicada
+		ej := ejecutorEspia{aplicadas: &aplicadas}
+		if err := Aplicar(context.Background(), mod, func(rol string) (Ejecutor, error) {
+			roles = append(roles, rol)
+			return ej, nil
+		}); err != nil {
+			t.Fatalf("%s: %v", mod.Nombre, err)
+		}
+		if got, want := strings.Join(roles, ","), strings.Join(casos[mod.Nombre], ","); got != want {
+			t.Errorf("%s: roles = %s, se esperaba %s", mod.Nombre, got, want)
+		}
+	}
 }

@@ -229,3 +229,53 @@ func TestAplicarCorridasConcurrentes(t *testing.T) {
 		}
 	}
 }
+
+// Si otra sesión retiene un lock sobre una tabla del módulo, Aplicar falla
+// dentro del tope de lock_timeout (10 s), el error menciona el timeout y el
+// módulo revierte completo.
+func TestAplicarLockTimeoutRevierteElModulo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	admin, cerrar := dbtest.AdminConn(t, ctx)
+	defer cerrar()
+	bloqueador, cerrarB := dbtest.AdminConn(t, ctx)
+	defer cerrarB()
+	limpiarTx(t, ctx, admin)
+	defer limpiarTx(t, ctx, admin)
+
+	resolver := func(string) (migrate.Ejecutor, error) { return admin, nil }
+	if err := migrate.Aplicar(ctx, moduloTx(nil), resolver); err != nil {
+		t.Fatalf("corrida inicial: %v", err)
+	}
+
+	tx, err := bloqueador.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, "LOCK TABLE mig_tx.t1 IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 0002_0nueva corre antes del 0002_grants (que se bloquea en el REVOKE sobre t1).
+	roto := moduloTx(map[string]string{"0002_0nueva.sql": `CREATE TABLE mig_tx.nueva (id int);`})
+	inicio := time.Now()
+	err = migrate.Aplicar(ctx, roto, resolver)
+	if err == nil || !strings.Contains(err.Error(), "lock timeout") {
+		t.Fatalf("se esperaba error de lock timeout, vino: %v", err)
+	}
+	if d := time.Since(inicio); d > 20*time.Second {
+		t.Errorf("Aplicar tardó %v, el tope es 10 s", d)
+	}
+
+	var existe bool
+	if e := admin.QueryRow(ctx, `SELECT to_regclass('mig_tx.nueva') IS NOT NULL`).Scan(&existe); e != nil {
+		t.Fatal(e)
+	}
+	if existe {
+		t.Error("mig_tx.nueva persistió: el timeout no revirtió el módulo")
+	}
+	if !tienePrivilegio(t, ctx, admin, "mig_tx.t2") {
+		t.Error("t2 perdió su grant tras el timeout")
+	}
+}

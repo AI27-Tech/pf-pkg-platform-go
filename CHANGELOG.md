@@ -12,6 +12,12 @@
 - `migrate/migrate_transaccion_integration_test.go`: contra Postgres, estado intermedio observado desde otra conexión, rollback total y 8 corridas concurrentes en 6 rondas (se saltan sin `PLATFORM_GO_TEST_DB`).
 - `migrate/migrate_integration_test.go`: usa la conexión directamente en lugar del adaptador `connEjecutor`, que ocultaba `Begin`.
 
+**Ajustes por revisión (PR #53):**
+- `lock_timeout` fijo de 10 s (`SET LOCAL`, justo tras el advisory lock, no configurable): si un lock de tabla no se obtiene a tiempo, el módulo revierte completo y reintentar es seguro. La transacción retiene los locks de tabla hasta el COMMIT, así que conviene migrar en ventana de poco tráfico.
+- El error de "ejecutores distintos" sugiere resolver todos los roles a un mismo ejecutor (una conexión admin). `mismoEjecutor` ya no entra en pánico con ejecutores cuyo `==` no es válido (se tratan como distintos).
+- Pruebas: el resolver recibe el `Rol` de cada esquema; contención de lock con rollback total; ejecutor no comparable.
+- **Límite conocido:** el `ALTER ROLE ... SET search_path` que hacen core y mensajeria fuera de `Aplicar` NO queda bajo el lock; dos corridas simultáneas pueden chocar con `tuple concurrently updated`. Lo resolverán los consumidores al subir el pin.
+
 **Archivos modificados:**
 - `migrate/migrate.go`
 - `migrate/migrate_test.go`

@@ -50,6 +50,13 @@ import (
 // mientras corren el bootstrap.
 const claveLock int64 = 0x4149323744543337
 
+// sqlLockTimeout acota la espera de cada lock de tabla del módulo a 10 s. Como
+// el módulo es atómico, si un lock no se obtiene a tiempo se revierte todo y
+// reintentar es seguro; sin tope, una migración atascada encolaría el tráfico
+// de la app detrás de los locks que ya retiene. Fijo a propósito: no es
+// configurable.
+const sqlLockTimeout = "SET LOCAL lock_timeout = '10s'"
+
 // iniciador lo cumplen *pgx.Conn, *pgxpool.Pool y pgx.Tx (en este caso Begin abre
 // un savepoint). Aplicar lo exige para poder aplicar el módulo en una sola
 // transacción.
@@ -107,6 +114,16 @@ type ResolverEjecutor func(rol string) (Ejecutor, error)
 // transacción posible y Aplicar falla antes de tocar la base. Los .sql no pueden
 // llevar sentencias que Postgres rechaza dentro de una transacción (CREATE INDEX
 // CONCURRENTLY, VACUUM, ...) ni sus propios BEGIN/COMMIT.
+//
+// La transacción retiene los locks de tabla de todos los archivos hasta el
+// COMMIT; por eso cada lock de tabla espera como máximo 10 s (lock_timeout) y,
+// si vence, el módulo revierte completo con un error que menciona el lock
+// timeout. Conviene migrar en ventana de poco tráfico.
+//
+// Límite: el ALTER ROLE ... SET search_path que core y mensajeria ejecutan
+// fuera de Aplicar NO queda bajo este lock; dos corridas simultáneas pueden
+// chocar ahí (tuple concurrently updated). Lo resuelven los consumidores al
+// subir el pin.
 func Aplicar(ctx context.Context, m Modulo, resolver ResolverEjecutor) error {
 	if len(m.Esquemas) == 0 {
 		return fmt.Errorf("migrate: módulo %q sin esquemas", m.Nombre)
@@ -137,7 +154,7 @@ func Aplicar(ctx context.Context, m Modulo, resolver ResolverEjecutor) error {
 	ej := resueltos[0].ej
 	for _, r := range resueltos[1:] {
 		if !mismoEjecutor(ej, r.ej) {
-			return fmt.Errorf("migrate: módulo %q: los roles %q y %q resuelven a ejecutores distintos; el módulo se aplica en una sola transacción y necesita un único ejecutor",
+			return fmt.Errorf("migrate: módulo %q: los roles %q y %q resuelven a ejecutores distintos; el módulo se aplica en una sola transacción y necesita un único ejecutor: resuelva todos los roles al mismo ejecutor (una conexión admin)",
 				m.Nombre, resueltos[0].esq.Rol, r.esq.Rol)
 		}
 	}
@@ -177,6 +194,9 @@ func aplicarFases(ctx context.Context, tx Ejecutor, modulo string, rs []esquemaR
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", claveLock); err != nil {
 		return fmt.Errorf("migrate: módulo %q: tomar el lock de migración: %w", modulo, err)
 	}
+	if _, err := tx.Exec(ctx, sqlLockTimeout); err != nil {
+		return fmt.Errorf("migrate: módulo %q: fijar lock_timeout: %w", modulo, err)
+	}
 
 	// Fase 1: el primer archivo (estructura: esquema, rol, tablas) de cada
 	// esquema, en el orden del módulo.
@@ -199,10 +219,16 @@ func aplicarFases(ctx context.Context, tx Ejecutor, modulo string, rs []esquemaR
 }
 
 // mismoEjecutor dice si a y b son el mismo ejecutor (misma conexión o pool). Un
-// tipo no comparable (== entraría en pánico) se trata como distinto.
-func mismoEjecutor(a, b Ejecutor) bool {
-	ta := reflect.TypeOf(a)
-	return ta == reflect.TypeOf(b) && ta.Comparable() && a == b
+// valor no comparable se trata como distinto: Comparable() no basta (un struct
+// con un campo any que guarda un slice es "comparable" y aun así == entra en
+// pánico), por eso se recupera.
+func mismoEjecutor(a, b Ejecutor) (mismo bool) {
+	defer func() {
+		if recover() != nil {
+			mismo = false
+		}
+	}()
+	return reflect.TypeOf(a) == reflect.TypeOf(b) && a == b
 }
 
 // aplicarArchivo lee un .sql del FS del esquema y lo ejecuta como una sola
