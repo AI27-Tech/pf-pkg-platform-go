@@ -1,7 +1,7 @@
 package auth
 
 import (
-	"maps"
+	"crypto/rsa"
 	"sync"
 	"time"
 )
@@ -17,8 +17,9 @@ type cacheVerificados struct {
 
 type entradaVerificada struct {
 	claims *Claims
-	kid    string    // clave con que se firmó: si sale del JWKS, la entrada deja de valer
-	exp    time.Time // `exp` del token
+	kid    string         // kid del header
+	pub    *rsa.PublicKey // clave con que se verificó: si el JWKS ya no la tiene bajo ese kid, la entrada deja de valer
+	exp    time.Time      // `exp` del token
 }
 
 func nuevaCacheVerificados(max int) *cacheVerificados {
@@ -60,11 +61,37 @@ func (c *cacheVerificados) guardar(llave [32]byte, e entradaVerificada, ahora ti
 	c.entradas[llave] = e
 }
 
-// clonar devuelve una copia que el llamador puede modificar sin tocar la entrada
-// guardada ni las copias de otras peticiones. La copia de Raw es superficial: un
-// valor compuesto (p. ej. `aud` como lista) se comparte y no se debe modificar.
+// clonar devuelve una copia profunda que el llamador puede modificar sin tocar
+// la entrada guardada ni las copias de otras peticiones.
 func (c *Claims) clonar() *Claims {
 	cp := *c
-	cp.Raw = maps.Clone(c.Raw)
+	cp.Raw, _ = clonarValor(c.Raw).(map[string]any)
 	return &cp
+}
+
+// clonarValor copia los valores que deja el JSON decodificado: mapas y listas se
+// copian a fondo; los escalares (string, float64, bool, nil) son inmutables.
+func clonarValor(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		if x == nil {
+			return x
+		}
+		m := make(map[string]any, len(x))
+		for k, e := range x {
+			m[k] = clonarValor(e)
+		}
+		return m
+	case []any:
+		if x == nil {
+			return x
+		}
+		l := make([]any, len(x))
+		for i, e := range x {
+			l[i] = clonarValor(e)
+		}
+		return l
+	default:
+		return v
+	}
 }

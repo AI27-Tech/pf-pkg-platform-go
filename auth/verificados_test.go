@@ -65,6 +65,9 @@ func TestCacheVerificacion_ReusaYDevuelveCopias(t *testing.T) {
 	if c1 == c2 {
 		t.Fatal("dos peticiones recibieron el mismo puntero de claims")
 	}
+	if n := v.aciertosCache.Load(); n != 1 {
+		t.Fatalf("aciertos = %d; la segunda verificación debía salir de la caché", n)
+	}
 	// Lo mismo para una copia que ya salió de la caché.
 	c2.Raw["sub"], c2.Subject = "otra vez", "otra vez"
 	c3, err := v.VerifyToken(context.Background(), tok)
@@ -73,6 +76,95 @@ func TestCacheVerificacion_ReusaYDevuelveCopias(t *testing.T) {
 	}
 	if c3.Subject != "usuario-1" || c3.Raw["sub"] != "usuario-1" || c3 == c2 {
 		t.Fatalf("una copia leída de la caché modificó la entrada: %q %v", c3.Subject, c3.Raw["sub"])
+	}
+}
+
+// Los valores anidados de Raw (listas y mapas) tampoco se comparten.
+func TestCacheVerificacion_RawAnidadoNoSeComparte(t *testing.T) {
+	key := nuevaClave(t)
+	srv, _ := jwksServer(t, testKid, &key.PublicKey)
+	v := NewVerifier(srv.URL, testAud, time.Hour)
+	c := claimsBase()
+	c["aud"] = []any{testAud, "otra"}
+	c["realm_access"] = map[string]any{"roles": []any{"monitorista"}}
+	c["grupos"] = []any{map[string]any{"nombre": "monitoreo"}}
+	tok := firmarToken(t, key, testKid, c)
+	c1, err := v.VerifyToken(context.Background(), tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1.Raw["aud"].([]any)[0] = "alterada"
+	c1.Raw["realm_access"].(map[string]any)["roles"].([]any)[0] = "administrador"
+	c1.Raw["grupos"].([]any)[0].(map[string]any)["nombre"] = "administracion"
+	c2, err := v.VerifyToken(context.Background(), tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c2.Raw["aud"].([]any)[0]; got != testAud {
+		t.Fatalf("aud anidado compartido entre peticiones: %v", got)
+	}
+	if got := c2.Raw["realm_access"].(map[string]any)["roles"].([]any)[0]; got != "monitorista" {
+		t.Fatalf("mapa anidado compartido entre peticiones: %v", got)
+	}
+	if got := c2.Raw["grupos"].([]any)[0].(map[string]any)["nombre"]; got != "monitoreo" {
+		t.Fatalf("mapa dentro de una lista compartido entre peticiones: %v", got)
+	}
+}
+
+// Si la clave se reemplaza conservando su kid, los tokens firmados con la
+// anterior dejan de valer aunque estén en la caché.
+func TestCacheVerificacion_ClaveReemplazadaConMismoKid(t *testing.T) {
+	vieja, nueva := nuevaClave(t), nuevaClave(t)
+	j := &jwksIntercambiable{kid: "k1", pub: &vieja.PublicKey}
+	srv := j.servir(t)
+	v := NewVerifier(srv.URL, testAud, time.Hour)
+	tok := firmarToken(t, vieja, "k1", claimsBase())
+	if _, err := v.VerifyToken(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	j.pub = &nueva.PublicKey // mismo kid, otra clave
+	j.mu.Unlock()
+	v.mu.Lock()
+	v.cacheExpiry = time.Now().Add(-time.Hour)
+	v.mu.Unlock()
+	otro := claimsBase()
+	otro["sesion_id"] = "sesion-2"
+	if _, err := v.VerifyToken(context.Background(), firmarToken(t, nueva, "k1", otro)); err != nil {
+		t.Fatalf("token de la clave nueva: %v", err)
+	}
+	if _, err := v.VerifyToken(context.Background(), tok); err == nil {
+		t.Fatal("un token firmado con la clave reemplazada no debe aceptarse desde la caché")
+	}
+}
+
+// Una sesión revocada después de cachear su token se rechaza: la revocación no
+// pasa por la caché.
+func TestCacheVerificacion_RevocacionPosteriorSeAplica(t *testing.T) {
+	key := nuevaClave(t)
+	srv, _ := jwksServer(t, testKid, &key.PublicKey)
+	v := NewVerifier(srv.URL, testAud, time.Hour)
+	tok := firmarToken(t, key, testKid, claimsBase()) // sesion_id = "sesion-1"
+	rev := revocacionFalsa{revocadas: map[string]bool{}}
+	protegido := Middleware(v, rev)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	pedir := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		protegido.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if c := pedir(); c != http.StatusOK {
+		t.Fatalf("antes de revocar: %d", c)
+	}
+	rev.revocadas["sesion-1"] = true
+	if c := pedir(); c != http.StatusUnauthorized {
+		t.Fatalf("tras revocar la sesión con el token en caché: %d; se esperaba 401", c)
+	}
+	if v.aciertosCache.Load() == 0 {
+		t.Fatal("la segunda petición debía salir de la caché para que la prueba valga")
 	}
 }
 
@@ -221,9 +313,14 @@ func TestCacheVerificacion_Concurrente(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range 200 {
-				c, err := v.VerifyToken(context.Background(), toks[(g+i)%len(toks)])
+				k := (g + i) % len(toks)
+				c, err := v.VerifyToken(context.Background(), toks[k])
 				if err != nil {
 					t.Error(err)
+					return
+				}
+				if want := string(rune('a' + k)); c.SesionID != want {
+					t.Errorf("token %d recibió la sesión %q; se esperaba %q", k, c.SesionID, want)
 					return
 				}
 				c.Raw["x"] = g // cada quien modifica su copia

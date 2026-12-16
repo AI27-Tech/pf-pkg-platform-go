@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	platformerrors "github.com/AI27-Tech/pf-pkg-platform-go/errors"
@@ -51,7 +52,8 @@ type Claims struct {
 	Audiencia Audiencia
 	// SesionID es el identificador de sesión de AI27, estable durante los refresh.
 	SesionID string
-	// Raw contiene todos los claims del token para uso posterior.
+	// Raw contiene todos los claims del token para uso posterior. Es una copia
+	// propia de cada llamada a VerifyToken.
 	Raw map[string]any
 }
 
@@ -95,6 +97,8 @@ type Verifier struct {
 	// verificados guarda los tokens que ya pasaron la verificación (DEC-179 #2).
 	// nil si la caché está apagada (ConCacheVerificacion(0)).
 	verificados *cacheVerificados
+	// aciertosCache cuenta las verificaciones servidas desde la caché (pruebas).
+	aciertosCache atomic.Int64
 }
 
 // MaxTokensVerificadosPorOmision acota la caché de verificación. Con 150
@@ -332,7 +336,8 @@ func (v *Verifier) VerifyToken(ctx context.Context, tokenString string) (*Claims
 	}
 	llave := sha256.Sum256([]byte(tokenString))
 	ahora := time.Now()
-	if e, ok := v.verificados.leer(llave, ahora); ok && v.claveUsable(e.kid, ahora) {
+	if e, ok := v.verificados.leer(llave, ahora); ok && v.claveUsable(e, ahora) {
+		v.aciertosCache.Add(1)
 		return e.claims.clonar(), nil
 	}
 	c, e, err := v.verificar(ctx, tokenString)
@@ -343,14 +348,16 @@ func (v *Verifier) VerifyToken(ctx context.Context, tokenString string) (*Claims
 	return c.clonar(), nil
 }
 
-// claveUsable dice si la clave kid sigue en la caché de claves y esa caché se
-// puede usar sin pedir el JWKS: vigente o vencida hace menos de 30 s (la misma
-// gracia de getKeys). Fuera de eso, el token se vuelve a verificar y, con el JWKS
-// caído, falla cerrado como sin caché.
-func (v *Verifier) claveUsable(kid string, ahora time.Time) bool {
+// claveUsable dice si la clave con que se verificó la entrada sigue en la caché
+// de claves bajo el mismo kid y esa caché se puede usar sin pedir el JWKS:
+// vigente o vencida hace menos de 30 s (la misma gracia de getKeys). Se compara
+// la clave y no solo el kid, para que reemplazar una clave conservando su kid
+// invalide los tokens firmados con la anterior. Fuera de eso, el token se vuelve
+// a verificar y, con el JWKS caído, falla cerrado como sin caché.
+func (v *Verifier) claveUsable(e entradaVerificada, ahora time.Time) bool {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	if _, ok := v.cachedKeys[kid]; !ok {
+	if pub, ok := v.cachedKeys[e.kid]; !ok || !pub.Equal(e.pub) {
 		return false
 	}
 	return v.cacheExpiry.After(ahora) || ahora.Sub(v.cacheExpiry) < 30*time.Second
@@ -359,7 +366,10 @@ func (v *Verifier) claveUsable(kid string, ahora time.Time) bool {
 // verificar hace la verificación completa: un solo parseo, con el kid leído del
 // header dentro de la función de clave.
 func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, entradaVerificada, error) {
-	var kid string
+	var (
+		kid string
+		pub *rsa.PublicKey
+	)
 	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
 			return nil, fmt.Errorf("auth: método de firma inesperado %v", t.Header["alg"])
@@ -372,11 +382,11 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 		if err != nil {
 			return nil, err
 		}
-		pubKey, ok := keys[kid]
-		if !ok {
+		var ok bool
+		if pub, ok = keys[kid]; !ok {
 			return nil, fmt.Errorf("auth: kid desconocido %q", kid)
 		}
-		return pubKey, nil
+		return pub, nil
 	},
 		jwt.WithExpirationRequired(),
 		jwt.WithAudience(v.expectedAudience),
@@ -434,7 +444,7 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 		claims.SesionID = sid
 	}
 
-	return claims, entradaVerificada{claims: claims, kid: kid, exp: exp.Time}, nil
+	return claims, entradaVerificada{claims: claims, kid: kid, pub: pub, exp: exp.Time}, nil
 }
 
 // audienciaDesdeRol mapea el rol a la Audiencia de dominio (DEC-054): solo

@@ -89,8 +89,9 @@ platform-go/
 │                     Audiencia (dominio Cliente|Interno). Recuerda los tokens
 │                     ya verificados hasta su `exp` (SHA-256 del token, 10 000
 │                     entradas; `ConCacheVerificacion(0)` la apaga). Una entrada
-│                     solo vale si su clave sigue en el JWKS y la caché de claves
-│                     es usable; la revocación no se cachea (DEC-179 #2).
+│                     solo vale si la misma clave sigue en el JWKS bajo su kid y la
+│                     caché de claves es usable; la revocación no se cachea
+│                     (DEC-179 #2).
 │                     Authenticator,
 │                     Middleware común con forma de Error de la plataforma,
 │                     ContextWithClaims y costura opcional de revocación.
