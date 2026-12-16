@@ -12,6 +12,8 @@ package redis
 
 import (
 	"context"
+	"io"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -148,6 +150,133 @@ func TestLatidoLlegaPorRedis(t *testing.T) {
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatalf("llegaron %d latidos, se esperaban 2", i)
+		}
+	}
+}
+
+// TestMensajeIlegibleYErrorDelHandlerNoTumbanAlWorker: lo que no es un sobre se
+// descarta y un handler que falla no detiene el consumo; el siguiente sobre
+// válido llega.
+func TestMensajeIlegibleYErrorDelHandlerNoTumbanAlWorker(t *testing.T) {
+	rdb := cliente(t)
+	d := Nueva(rdb)
+	llegadas := make(chan string, 4)
+	primero := true
+	w, _ := d.SubscribeBroadcast(func(_ context.Context, s bus.Sobre) error {
+		llegadas <- s.EventoID
+		if primero {
+			primero = false
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = w.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+
+	if err := rdb.Publish(ctx, canalBroadcast("sesion.revocada"), "esto no es json").Err(); err != nil {
+		t.Fatalf("publicar basura: %v", err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if err := d.Broadcast(ctx, bus.Sobre{EventoID: id, Tipo: "sesion.revocada", Version: 1}); err != nil {
+			t.Fatalf("broadcast %s: %v", id, err)
+		}
+	}
+	for _, quiero := range []string{"a", "b"} {
+		select {
+		case got := <-llegadas:
+			if got != quiero {
+				t.Fatalf("llegó %q, se esperaba %q (la basura debió descartarse)", got, quiero)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("nunca llegó %q: el worker se detuvo", quiero)
+		}
+	}
+}
+
+// proxy reenvía TCP de un puerto local a destino. Sirve para simular un Redis que
+// aparece tarde.
+func proxy(t *testing.T, escucha, destino string) {
+	t.Helper()
+	l, err := net.Listen("tcp", escucha)
+	if err != nil {
+		t.Fatalf("escuchar %s: %v", escucha, err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				up, err := net.Dial("tcp", destino)
+				if err != nil {
+					_ = c.Close()
+					return
+				}
+				go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
+				_, _ = io.Copy(c, up)
+				_ = c.Close()
+			}()
+		}
+	}()
+}
+
+// TestArrancaConRedisCaidoYSeRecupera: con Redis inaccesible al arrancar, Run no
+// termina (no tumba al RunGroup) y Ready reporta el fallo; cuando Redis aparece,
+// el worker se suscribe solo y entrega.
+func TestArrancaConRedisCaidoYSeRecupera(t *testing.T) {
+	real := cliente(t)
+	opts := real.Options()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("puerto libre: %v", err)
+	}
+	direccion := l.Addr().String()
+	_ = l.Close() // nadie escucha todavía
+
+	caido := goredis.NewClient(&goredis.Options{Addr: direccion, MaxRetries: -1, DialTimeout: 200 * time.Millisecond})
+	t.Cleanup(func() { _ = caido.Close() })
+	d := Nueva(caido)
+	llegadas := make(chan bus.Sobre, 1)
+	w, _ := d.SubscribeBroadcast(func(_ context.Context, s bus.Sobre) error { llegadas <- s; return nil })
+
+	if err := w.Ready(context.Background()); err == nil {
+		t.Fatal("Ready debió fallar con Redis inaccesible")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	hecho := make(chan error, 1)
+	go func() { hecho <- w.Run(ctx) }()
+	select {
+	case err := <-hecho:
+		t.Fatalf("Run terminó con Redis caído (devolvió %v) y tumbaría al RunGroup", err)
+	case <-time.After(1500 * time.Millisecond):
+	}
+
+	proxy(t, direccion, opts.Addr) // Redis "aparece"
+	limite := time.Now().Add(6 * time.Second)
+	for {
+		if err := Nueva(real).Broadcast(ctx, bus.Sobre{EventoID: "tras-recuperar", Tipo: "sesion.revocada", Version: 1}); err != nil {
+			t.Fatalf("broadcast: %v", err)
+		}
+		select {
+		case got := <-llegadas:
+			if got.EventoID != "tras-recuperar" {
+				t.Fatalf("EventoID = %q", got.EventoID)
+			}
+			cancel()
+			if err := <-hecho; err != nil {
+				t.Fatalf("Run debió devolver nil al cancelar, devolvió %v", err)
+			}
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+		if time.Now().After(limite) {
+			t.Fatal("el worker no se recuperó tras aparecer Redis")
 		}
 	}
 }

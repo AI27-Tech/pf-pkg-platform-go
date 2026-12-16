@@ -8,6 +8,7 @@ import (
 
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus/memory"
+	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 )
 
 // TestHeartbeatLlegaPorBroadcast verifica que el emisor difunde latidos
@@ -74,5 +75,60 @@ func TestEmisorDrenaAlCancelar(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run no drenó al cancelar el contexto")
+	}
+}
+
+// difusorFalla cuenta los intentos y siempre falla, como un Broadcaster con la
+// conexión caída.
+type difusorFalla struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (d *difusorFalla) Broadcast(context.Context, bus.Sobre) error {
+	d.mu.Lock()
+	d.n++
+	d.mu.Unlock()
+	return context.DeadlineExceeded
+}
+
+func (d *difusorFalla) SubscribeBroadcast(bus.Handler) (worker.Worker, error) { return nil, nil }
+
+func (d *difusorFalla) intentos() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.n
+}
+
+// TestEmisorSigueSiBroadcastFalla: un fallo de Broadcast no detiene el emisor; el
+// próximo tick reintenta (la ausencia de latido es lo que el consumidor lee como
+// canal obsoleto).
+func TestEmisorSigueSiBroadcastFalla(t *testing.T) {
+	d := &difusorFalla{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = bus.NuevoEmisorHeartbeat(d, 10*time.Millisecond).Run(ctx) }()
+
+	limite := time.Now().Add(2 * time.Second)
+	for d.intentos() < 3 {
+		if time.Now().After(limite) {
+			t.Fatalf("el emisor se detuvo tras %d intentos fallidos", d.intentos())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestContratoDelLatido fija los valores que los consumidores reconocen: el Tipo
+// reservado, el periodo por defecto (tres latidos perdidos cruzan el umbral de
+// 15 s de ADR 26 §5) y el nombre del worker en readiness.
+func TestContratoDelLatido(t *testing.T) {
+	if bus.TipoHeartbeat != "bus.heartbeat" {
+		t.Errorf("TipoHeartbeat = %q, se esperaba bus.heartbeat", bus.TipoHeartbeat)
+	}
+	if bus.IntervaloHeartbeatPorDefecto != 5*time.Second {
+		t.Errorf("IntervaloHeartbeatPorDefecto = %v, se esperaba 5s", bus.IntervaloHeartbeatPorDefecto)
+	}
+	if n := bus.NuevoEmisorHeartbeat(&difusorFalla{}, 0).Name(); n != "bus-heartbeat" {
+		t.Errorf("Name = %q, se esperaba bus-heartbeat", n)
 	}
 }

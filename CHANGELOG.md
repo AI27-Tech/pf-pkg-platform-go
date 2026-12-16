@@ -12,7 +12,12 @@
 - `bus/heartbeat.go`: movido desde `bus/nats/heartbeat.go` sin cambio de comportamiento.
 - `bus/heartbeat_test.go`: pruebas sin broker con `bus/memory` (latidos con tipo y sensibilidad correctos; `Run` devuelve nil al cancelar). Reemplaza a `bus/nats/heartbeat_test.go`.
 
-**Límites conocidos:** lo publicado durante un corte de Redis se pierde (por diseño, ADR 26: la frescura la dan los latidos y la convergencia el snapshot). Si el handler se queda atrás y se llena el buffer de 128, go-redis descarta mensajes. Con ElastiCache en modo clúster el PUBLISH clásico se propaga a todos los nodos; no se probó contra ElastiCache.
+**Ajustes por la revisión semántica (PR #58):**
+- `Run` ya no termina si Redis no responde al arrancar o la suscripción se cae: reintenta cada 1 s y devuelve siempre `nil` al cancelar. Antes devolvía error y el `RunGroup` habría apagado a los demás workers; `bus/nats` no falla en ese caso. `Ready` sigue reportando el fallo.
+- El envío al handler espera como máximo 1 s a que haya lugar en el buffer y luego descarta; por defecto go-redis bloquea su lector hasta 60 s. El comentario del código ya dice lo que hace.
+- Pruebas nuevas (etiqueta `redis`): un mensaje ilegible y un handler que falla no detienen el consumo; arranque con Redis caído y recuperación al aparecer (con un proxy TCP). En `bus`: un fallo de `Broadcast` no detiene el emisor de latido y se fijan `TipoHeartbeat`, el intervalo por defecto y el nombre del worker.
+
+**Límites conocidos:** lo publicado durante un corte de Redis se pierde (por diseño, ADR 26: la frescura la dan los latidos y la convergencia el snapshot). Si el handler se queda atrás y se llena el buffer de 128, se descartan mensajes tras 1 s. Con ElastiCache en modo clúster el PUBLISH clásico se propaga a todos los nodos; no se probó contra ElastiCache.
 
 ## 2026-12-16 09:35 — bus: `NuevoReemisor` pasa a `bus` y recibe la interfaz `Subscriber` (E0-T13)
 

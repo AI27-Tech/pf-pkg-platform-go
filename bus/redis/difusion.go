@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 
@@ -28,10 +29,20 @@ import (
 // que usa bus/nats para sus sujetos. El canal completo es ai27.broadcast.<tipo>.
 const prefijoBroadcast = "ai27.broadcast."
 
-// tamanoBuffer es la capacidad del canal interno de cada suscriptor. Si el
-// handler se queda atrás y se llena, go-redis descarta mensajes (no bloquea al
-// broker): aceptable en difusión efímera, donde el latido delata un canal sordo.
-const tamanoBuffer = 128
+// tamanoBuffer es la capacidad del canal interno de cada suscriptor y
+// esperaEnvio cuánto espera go-redis a que el handler libere un lugar antes de
+// descartar el mensaje (por defecto serían 60 s con el lector bloqueado). En
+// difusión efímera descartar es aceptable: el latido delata un canal sordo.
+const (
+	tamanoBuffer = 128
+	esperaEnvio  = time.Second
+)
+
+// esperaReintento es el tiempo entre intentos de suscripción cuando Redis no
+// responde al arrancar o la suscripción se cae. Run no termina por eso: un
+// worker que devuelve error tumba al RunGroup entero, y Redis caído al arranque
+// no debe apagar los demás workers (bus/nats tampoco falla en ese caso).
+const esperaReintento = time.Second
 
 func canalBroadcast(tipo string) string { return prefijoBroadcast + tipo }
 
@@ -85,29 +96,40 @@ func (s *suscriptor) Ready(ctx context.Context) error {
 	return nil
 }
 
-// Run bloquea hasta que ctx se cancele. Espera la confirmación de la suscripción
-// antes de leer, de modo que, al arrancar, lo publicado después de que Run
-// avance ya se recibe. go-redis se reconecta y se vuelve a suscribir solo; lo
-// publicado durante el corte se pierde por diseño.
+// Run bloquea hasta que ctx se cancele y siempre devuelve nil. Si Redis no
+// responde o la suscripción se cae, reintenta cada esperaReintento; mientras
+// tanto Ready reporta el fallo. Espera la confirmación de la suscripción antes de
+// leer, de modo que lo publicado después de que se confirma ya se recibe. go-redis
+// se reconecta y se vuelve a suscribir solo; lo publicado durante un corte se
+// pierde por diseño.
 func (s *suscriptor) Run(ctx context.Context) error {
+	for {
+		s.servir(ctx)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(esperaReintento):
+		}
+	}
+}
+
+// servir mantiene una suscripción hasta que ctx se cancele o falle.
+func (s *suscriptor) servir(ctx context.Context) {
 	ps := s.rdb.PSubscribe(ctx, prefijoBroadcast+"*")
 	defer func() { _ = ps.Close() }()
 
 	if _, err := ps.Receive(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return fmt.Errorf("suscribiendo a difusión: %w", err)
+		return
 	}
 
-	entregas := ps.Channel(goredis.WithChannelSize(tamanoBuffer))
+	entregas := ps.Channel(goredis.WithChannelSize(tamanoBuffer), goredis.WithChannelSendTimeout(esperaEnvio))
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case msg, ok := <-entregas:
 			if !ok {
-				return nil
+				return
 			}
 			var sobre bus.Sobre
 			if err := json.Unmarshal([]byte(msg.Payload), &sobre); err != nil {
