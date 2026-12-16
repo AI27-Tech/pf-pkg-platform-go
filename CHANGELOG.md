@@ -19,6 +19,8 @@
 - `auth/verificados_test.go` (nuevo): reuso con copias independientes, token con firma ajena no aceptado ni guardado, vencimiento por `exp`, clave retirada del JWKS, fallo cerrado con el JWKS caído, caché apagada, tope y concurrencia (`-race`). Cada propiedad tiene una mutación que la prueba atrapa. `BenchmarkVerifyToken` compara con y sin caché.
 - `README.md`: descripción de `auth`.
 
+**Medido:** `BenchmarkVerifyToken` en el host (Apple Silicon): 31 µs y 61 asignaciones por verificación sin caché, contra 0.49 µs y 4 asignaciones con caché. En el contenedor de `core` de la prueba de carga (1 vCPU), la verificación costaba ~280 µs por petición (pprof).
+
 **Revisión de seguridad:** Daniel, antes de fusionar (DEC-179 #2).
 
 ## 2026-12-16 09:35 — bus: `NuevoReemisor` pasa a `bus` y recibe la interfaz `Subscriber` (E0-T13)
