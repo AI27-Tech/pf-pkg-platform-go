@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-16 09:35 — bus: `NuevoReemisor` pasa a `bus` y recibe la interfaz `Subscriber` (E0-T13)
+
+**Resumen:** el reemisor de difusión (consumidor durable que reemite por el `Broadcaster`) no usa nada propio de NATS: solo llama a `Subscribe`. Se mueve de `bus/nats` a `bus` y acepta cualquier `bus.Subscriber`, de modo que sirva igual con NATS, con el adaptador de AWS de E0-T13 y con el bus en memoria.
+
+**Compatibilidad:** incompatible para quien llame `nats.NuevoReemisor`. El único llamador es `pf-svc-core` (`cmd/core/main.go`): al subir su pin cambia `busnats.NuevoReemisor(bc.durable, ...)` por `bus.NuevoReemisor(bc.durable, ...)`; los argumentos no cambian. No se deja alias en `bus/nats` (se migra al llamador y se borra la API vieja).
+
+**Cambios:**
+- `bus/reemisor.go`: `NuevoReemisor(durable Subscriber, difusor Broadcaster, ...)`, movido desde `bus/nats/reemisor.go` sin cambio de comportamiento.
+- `bus/reemisor_test.go`: prueba sin broker con `bus/memory`: lo publicado sale por la difusión con todos sus campos intactos (incluidos `Version`, `Sensibilidad`, `OcurridoEn` y `TraceContext`) y un tipo fuera del filtro no se difunde.
+- `bus/nats/reemisor_test.go`: usa `bus.NuevoReemisor`; sigue corriendo contra NATS real con la etiqueta `nats`.
+
 ## 2026-12-04 10:55 — migrate: un módulo se aplica en una transacción bajo advisory lock (DT-37)
 
 **Resumen:** `migrate.Aplicar` ya no ejecuta cada `.sql` en su propia transacción. Abre una transacción por módulo, toma `pg_advisory_xact_lock` y aplica en ella todos los archivos de todos los esquemas (las dos fases de ADR 33 no cambian). Si un archivo falla, el módulo entero hace rollback. Con eso, el `REVOKE ALL ON ALL TABLES` de cada `0002_grants.sql` ya no se ve ni se persiste sin los grants de los archivos posteriores, y dos corridas simultáneas se serializan en vez de fallar con `tuple concurrently updated`.

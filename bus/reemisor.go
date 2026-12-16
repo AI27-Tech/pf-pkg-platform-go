@@ -9,22 +9,22 @@
 // local; una suscripción durable entregaría el evento a UNA sola. El reemisor
 // cierra esa brecha: consume el durable una vez y lo grita por el broadcast.
 //
-// Es puro transporte: no toca base de datos ni conoce el dominio. Vive en
-// platform-go para que cualquier módulo lo instancie con los tipos que deba
+// Es puro transporte: no toca base de datos ni conoce el dominio, y no depende
+// de un broker concreto: sirve con cualquier Subscriber (NATS, AWS, memoria).
+// Vive en bus para que cualquier módulo lo instancie con los tipos que deba
 // reemitir. El durable del reemisor es independiente de los consumidores reales
 // del mismo stream: en JetStream cada consumidor durable recibe todos los
 // mensajes, así que reemitir no le roba entregas a nadie.
-package nats
+package bus
 
 import (
 	"context"
 
-	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 )
 
-// NuevoReemisor crea el worker reemisor: un consumidor durable sobre el stream
-// de la superficie dada que, por cada sobre recibido, lo difunde con el
+// NuevoReemisor crea el worker reemisor: un consumidor durable sobre la
+// superficie dada que, por cada sobre recibido, lo difunde con el
 // Broadcaster. durableName identifica al consumidor durable del reemisor (p. ej.
 // "reemisor-broadcast"); filtroTipos restringe qué tipos reemite (vacío = toda
 // la superficie).
@@ -34,8 +34,8 @@ import (
 // (conexión caída), el handler devuelve error: el sobre no se acusa y se
 // reintenta, de modo que una difusión perdida por una caída transitoria se
 // reintente al volver.
-func NuevoReemisor(durable *Durable, difusor bus.Broadcaster, durableName string, superficie bus.Sensibilidad, filtroTipos []string) (worker.Worker, error) {
-	reemitir := func(ctx context.Context, s bus.Sobre) error {
+func NuevoReemisor(durable Subscriber, difusor Broadcaster, durableName string, superficie Sensibilidad, filtroTipos []string) (worker.Worker, error) {
+	reemitir := func(ctx context.Context, s Sobre) error {
 		return difusor.Broadcast(ctx, s)
 	}
 	return durable.Subscribe(durableName, superficie, filtroTipos, reemitir)

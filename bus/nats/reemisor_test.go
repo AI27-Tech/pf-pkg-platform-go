@@ -50,7 +50,7 @@ func TestReemisorDurableADifusion(t *testing.T) {
 	}
 
 	// El reemisor: consumidor durable del stream amplio que difunde cada sobre.
-	wReemisor, err := NuevoReemisor(d, c, "reemisor-broadcast", bus.SensibilidadAmplia, []string{"sesion.revocada"})
+	wReemisor, err := bus.NuevoReemisor(d, c, "reemisor-broadcast", bus.SensibilidadAmplia, []string{"sesion.revocada"})
 	if err != nil {
 		t.Fatalf("nuevo reemisor: %v", err)
 	}
