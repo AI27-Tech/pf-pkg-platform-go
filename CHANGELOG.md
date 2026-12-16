@@ -1,5 +1,24 @@
 # CHANGELOG
 
+## 2026-12-16 12:50 — bus: difusión sobre Redis (`bus/redis`) y emisor de latido en `bus` (E0-T13)
+
+**Resumen:** nuevo adaptador `bus/redis` del puerto `bus.Broadcaster` sobre Redis pub/sub (ElastiCache/Valkey en AWS, ADR 37 §5), con el mismo contrato que `bus/nats/broadcast.go`: fan-out efímero a todas las réplicas, canal `ai27.broadcast.<tipo>`. Como el emisor de latido tampoco dependía de NATS (solo de `bus.Broadcaster`), se mueve de `bus/nats` a `bus` junto con `TipoHeartbeat` e `IntervaloHeartbeatPorDefecto`, igual que se hizo con el reemisor.
+
+**Compatibilidad:** incompatible para quien use `nats.NuevoEmisorHeartbeat`, `nats.TipoHeartbeat` o `nats.IntervaloHeartbeatPorDefecto`. El único llamador es `pf-svc-core` (`cmd/core/main.go:221`): al subir su pin cambia `busnats.NuevoEmisorHeartbeat(...)` por `bus.NuevoEmisorHeartbeat(...)` con los mismos argumentos. Sin alias en `bus/nats`. `go.mod` no cambia (`go-redis` ya era dependencia directa).
+
+**Cambios:**
+- `bus/redis/difusion.go`: `Nueva(goredis.UniversalClient)`, `Broadcast` (PUBLISH) y `SubscribeBroadcast` (PSUBSCRIBE `ai27.broadcast.*`, espera la confirmación de la suscripción antes de leer, se desuscribe al cancelar). `Ready` hace PING. El cliente lo abre y cierra quien lo creó.
+- `bus/redis/difusion_test.go` (etiqueta `redis`, contra Redis real): `bustest.EjecutarBroadcaster`; el sobre llega con todos sus campos, incluido `TraceContext`; al cancelar no queda la suscripción colgada (`PUBSUB NUMPAT` vuelve a 0); el latido llega por Redis.
+- `bus/heartbeat.go`: movido desde `bus/nats/heartbeat.go` sin cambio de comportamiento.
+- `bus/heartbeat_test.go`: pruebas sin broker con `bus/memory` (latidos con tipo y sensibilidad correctos; `Run` devuelve nil al cancelar). Reemplaza a `bus/nats/heartbeat_test.go`.
+
+**Ajustes por la revisión semántica (PR #58):**
+- `Run` ya no termina si Redis no responde al arrancar o la suscripción se cae: reintenta cada 1 s y devuelve siempre `nil` al cancelar. Antes devolvía error y el `RunGroup` habría apagado a los demás workers; `bus/nats` no falla en ese caso. `Ready` sigue reportando el fallo.
+- El envío al handler espera como máximo 1 s a que haya lugar en el buffer y luego descarta; por defecto go-redis bloquea su lector hasta 60 s. El comentario del código ya dice lo que hace.
+- Pruebas nuevas (etiqueta `redis`): un mensaje ilegible y un handler que falla no detienen el consumo; arranque con Redis caído y recuperación al aparecer (con un proxy TCP). En `bus`: un fallo de `Broadcast` no detiene el emisor de latido y se fijan `TipoHeartbeat`, el intervalo por defecto y el nombre del worker.
+
+**Límites conocidos:** lo publicado durante un corte de Redis se pierde (por diseño, ADR 26: la frescura la dan los latidos y la convergencia el snapshot). Si el handler se queda atrás y se llena el buffer de 128, se descartan mensajes tras 1 s. Con ElastiCache en modo clúster el PUBLISH clásico se propaga a todos los nodos; no se probó contra ElastiCache.
+
 ## 2026-12-16 09:35 — bus: `NuevoReemisor` pasa a `bus` y recibe la interfaz `Subscriber` (E0-T13)
 
 **Resumen:** el reemisor de difusión (consumidor durable que reemite por el `Broadcaster`) no usa nada propio de NATS: solo llama a `Subscribe`. Se mueve de `bus/nats` a `bus` y acepta cualquier `bus.Subscriber`, de modo que sirva igual con NATS, con el adaptador de AWS de E0-T13 y con el bus en memoria.
