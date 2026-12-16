@@ -5,14 +5,14 @@
 // señal del canal" (sea un latido o un evento real).
 //
 // Es puro transporte sobre el Broadcaster, igual que el reemisor: no toca base
-// de datos ni dominio. Vive en platform-go para que la raíz lo instancie.
-package nats
+// de datos ni dominio y no depende de un broker concreto (NATS, Redis, memoria).
+// Vive en bus para que la raíz lo instancie con cualquier Broadcaster.
+package bus
 
 import (
 	"context"
 	"time"
 
-	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 	"github.com/AI27-Tech/pf-pkg-platform-go/worker"
 )
 
@@ -30,7 +30,7 @@ const IntervaloHeartbeatPorDefecto = 5 * time.Second
 // NuevoEmisorHeartbeat crea el worker que difunde un latido por el Broadcaster
 // cada intervalo. Si intervalo <= 0, usa IntervaloHeartbeatPorDefecto. El worker
 // lo arranca la raíz en su RunGroup; al cancelar el contexto, se detiene.
-func NuevoEmisorHeartbeat(difusor bus.Broadcaster, intervalo time.Duration) worker.Worker {
+func NuevoEmisorHeartbeat(difusor Broadcaster, intervalo time.Duration) worker.Worker {
 	if intervalo <= 0 {
 		intervalo = IntervaloHeartbeatPorDefecto
 	}
@@ -38,7 +38,7 @@ func NuevoEmisorHeartbeat(difusor bus.Broadcaster, intervalo time.Duration) work
 }
 
 type emisorHeartbeat struct {
-	difusor   bus.Broadcaster
+	difusor   Broadcaster
 	intervalo time.Duration
 }
 
@@ -58,10 +58,10 @@ func (e *emisorHeartbeat) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			_ = e.difusor.Broadcast(ctx, bus.Sobre{
+			_ = e.difusor.Broadcast(ctx, Sobre{
 				Tipo:         TipoHeartbeat,
 				OcurridoEn:   time.Now().UTC(),
-				Sensibilidad: bus.SensibilidadRestringida,
+				Sensibilidad: SensibilidadRestringida,
 			})
 		}
 	}
