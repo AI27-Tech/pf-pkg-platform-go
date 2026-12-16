@@ -45,12 +45,19 @@ func TestReemisorDifundeLoPublicado(t *testing.T) {
 	}
 	ahora := time.Now().UTC()
 	publicar(bus.Sobre{EventoID: "ajeno-1", Tipo: "viaje.estado_cambiado", Version: 1, AgregadoID: "viaje-1", Sensibilidad: bus.SensibilidadAmplia, OcurridoEn: ahora, Payload: []byte(`{}`)})
-	publicar(bus.Sobre{EventoID: "rev-1", Tipo: "sesion.revocada", Version: 1, AgregadoID: "sesion-abc", Sensibilidad: bus.SensibilidadAmplia, OcurridoEn: ahora, Payload: []byte(`{"sesion_id":"sesion-abc"}`)})
+	traza := map[string]string{"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}
+	publicar(bus.Sobre{EventoID: "rev-1", Tipo: "sesion.revocada", Version: 1, AgregadoID: "sesion-abc", Sensibilidad: bus.SensibilidadAmplia, OcurridoEn: ahora, Payload: []byte(`{"sesion_id":"sesion-abc"}`), TraceContext: traza})
 
 	select {
 	case got := <-llegadas:
 		if got.EventoID != "rev-1" || got.Tipo != "sesion.revocada" || got.AgregadoID != "sesion-abc" || string(got.Payload) != `{"sesion_id":"sesion-abc"}` {
 			t.Fatalf("sobre difundido = %+v, no coincide con el publicado", got)
+		}
+		if got.Version != 1 || got.Sensibilidad != bus.SensibilidadAmplia || !got.OcurridoEn.Equal(ahora) {
+			t.Fatalf("version, sensibilidad u ocurrido_en alterados: %+v", got)
+		}
+		if got.TraceContext["traceparent"] != traza["traceparent"] || len(got.TraceContext) != len(traza) {
+			t.Fatalf("TraceContext = %v, se esperaba %v", got.TraceContext, traza)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("la difusión nunca llegó: el reemisor no difundió")

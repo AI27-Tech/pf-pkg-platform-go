@@ -8,7 +8,7 @@
 
 **Cambios:**
 - `bus/reemisor.go`: `NuevoReemisor(durable Subscriber, difusor Broadcaster, ...)`, movido desde `bus/nats/reemisor.go` sin cambio de comportamiento.
-- `bus/reemisor_test.go`: prueba sin broker con `bus/memory`: lo publicado sale por la difusión con sus campos intactos y un tipo fuera del filtro no se difunde.
+- `bus/reemisor_test.go`: prueba sin broker con `bus/memory`: lo publicado sale por la difusión con todos sus campos intactos (incluidos `Version`, `Sensibilidad`, `OcurridoEn` y `TraceContext`) y un tipo fuera del filtro no se difunde.
 - `bus/nats/reemisor_test.go`: usa `bus.NuevoReemisor`; sigue corriendo contra NATS real con la etiqueta `nats`.
 
 ## 2026-12-04 10:55 — migrate: un módulo se aplica en una transacción bajo advisory lock (DT-37)
