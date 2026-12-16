@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 2026-12-16 13:30 — auth: caché de tokens verificados y un solo parseo (DEC-179 #2)
+
+**Resumen:** verificar la firma RS256 del JWT es el costo fijo más grande de una petición a `core`: 39 % del CPU de una petición sin trabajo de negocio, medido con pprof en la prueba de carga del panel. Además, `VerifyToken` parseaba cada token dos veces. Ahora el `Verifier` recuerda los tokens que ya pasaron la verificación hasta su `exp`, y verifica con un solo parseo.
+
+**Qué no cambia (seguridad):**
+- Una entrada solo se usa si la clave con que se firmó el token **sigue en el JWKS** y la caché de claves es usable (vigente o dentro de la gracia de 30 s). Rotar o retirar una clave y el **fallo cerrado** con el JWKS caído valen igual que sin caché.
+- Un token **vencido** se vuelve a verificar y se rechaza.
+- La **revocación de sesiones** (ADR 26) no se cachea: el `Middleware` la consulta en cada petición, después de `VerifyToken`.
+- Los tokens **rechazados no se guardan**: un token alterado o con firma ajena se verifica cada vez.
+- La llave es el SHA-256 del token completo; el token no se guarda. Cada llamador recibe su propia copia de `Claims` (copia superficial de `Raw`).
+
+**Compatibilidad:** las firmas públicas no cambian. La caché va activa por omisión con 10 000 entradas (`MaxTokensVerificadosPorOmision`); `ConCacheVerificacion(0)` la apaga y `ConCacheVerificacion(n)` cambia el tope. Al llenarse, borra las vencidas y, si sigue llena, se vacía. Los mensajes de error de `kid` faltante o desconocido ahora llegan envueltos en «auth: verificar token: …»; ningún llamador los compara.
+
+**Cambios:**
+- `auth/jwt.go`: `VerifyToken` consulta la caché y, si no hay entrada usable, `verificar` hace un solo `jwt.Parse` con el `kid` leído en la función de clave. `claveUsable` aplica la misma gracia que `getKeys`.
+- `auth/verificados.go` (nuevo): `cacheVerificados` (mapa acotado bajo mutex) y `Claims.clonar`.
+- `auth/verificados_test.go` (nuevo): reuso con copias independientes, token con firma ajena no aceptado ni guardado, vencimiento por `exp`, clave retirada del JWKS, fallo cerrado con el JWKS caído, caché apagada, tope y concurrencia (`-race`). Cada propiedad tiene una mutación que la prueba atrapa. `BenchmarkVerifyToken` compara con y sin caché.
+- `README.md`: descripción de `auth`.
+
+**Revisión de seguridad:** Daniel, antes de fusionar (DEC-179 #2).
+
 ## 2026-12-16 09:35 — bus: `NuevoReemisor` pasa a `bus` y recibe la interfaz `Subscriber` (E0-T13)
 
 **Resumen:** el reemisor de difusión (consumidor durable que reemite por el `Broadcaster`) no usa nada propio de NATS: solo llama a `Subscribe`. Se mueve de `bus/nats` a `bus` y acepta cualquier `bus.Subscriber`, de modo que sirva igual con NATS, con el adaptador de AWS de E0-T13 y con el bus en memoria.
