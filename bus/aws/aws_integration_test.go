@@ -1,16 +1,20 @@
 //go:build aws
 
-// Pruebas del adaptador contra un emulador de SNS y SQS REAL en el sentido de que
-// habla el protocolo (no un doble nuestro). Llevan la etiqueta "aws" para no
-// romper CI sin emulador. Para correrlas:
+// Pruebas del adaptador contra un emulador de SNS y SQS que habla el protocolo
+// (no un doble nuestro). Llevan la etiqueta "aws" para no romper CI sin emulador.
+// Para correrlas:
 //
-//	docker run --rm -p 4566:4566 -e SERVICES=sns,sqs localstack/localstack:3.8
-//	AWS_ENDPOINT_URL=http://127.0.0.1:4566 go test -tags aws ./bus/aws/
+//	docker run --rm -p 5000:5000 motoserver/moto:latest
+//	AWS_ENDPOINT_URL=http://127.0.0.1:5000 go test -tags aws ./bus/aws/
 //
-// Se fija la 3.8: desde el 2026-03-23 LocalStack exige suscripción para uso
-// comercial, y esa versión es anterior. Un emulador NO acredita el servicio real:
-// la definición de terminado de E0-T13 pide repetir esta batería contra SNS y SQS
-// de argos-dev (E0-T11 y E0-T12).
+// Se usa moto (Apache 2.0) y no LocalStack: desde el 2026-03-23 LocalStack exige
+// suscripción para uso comercial, y su versión 3.8 reparte los mensajes de SNS FIFO
+// en hilos y los invierte dentro de un mismo grupo (3 de 12 corridas de
+// OrdenPorClaveDeAgregado), aunque mandados directo a SQS llegan en orden. Un
+// emulador NO acredita el servicio real: no aplica políticas de acceso ni cifrado,
+// y la definición de terminado de E0-T13 pide repetir esta batería contra SNS y SQS
+// de argos-dev (E0-T11 y E0-T12), incluida TestDosReplicasNoCorrenElMismoGrupoALaVez
+// con BUS_AWS_REAL=1.
 package aws
 
 import (
@@ -19,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -278,5 +283,128 @@ func TestVenenosoDelLadoDelConsumidor(t *testing.T) {
 	out, err := qc.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{QueueUrl: awssdk.String(cfg.Colas["mod-a"].DLQURL), WaitTimeSeconds: 2})
 	if err != nil || len(out.Messages) != 1 || awssdk.ToString(out.Messages[0].Body) != "esto no es un sobre" {
 		t.Fatalf("DLQ: %+v, err = %v", out, err)
+	}
+}
+
+func sobreDe(id, agregado string) bus.Sobre {
+	return bus.Sobre{EventoID: id, Tipo: "viaje.creado", Version: 1, AgregadoID: agregado, OcurridoEn: time.Now().UTC(), Payload: []byte(`{}`)}
+}
+
+// TestUnMensajeSanoNoPagaLosFallosDeSuVecino: dos mensajes del mismo grupo; el
+// primero falla siempre y el segundo falla una sola vez. El segundo no debe llegar
+// a la DLQ por los intentos que gastó esperando: debe correr, fallar una vez y
+// pasar en su segundo intento, y solo el primero queda en cuarentena.
+func TestUnMensajeSanoNoPagaLosFallosDeSuVecino(t *testing.T) {
+	sc, qc := clientes(t)
+	cfg := montar(t, sc, qc, []consumidorInfra{{"mod-a", bus.SensibilidadAmplia}})
+	b := Nuevo(sc, qc, bus.NuevoRegistry([]bus.TipoRegistrado{{Tipo: "viaje.creado", Version: 1}}), cfg)
+
+	var llamadas = map[string]*atomic.Int64{"m1": {}, "m2": {}}
+	var m2Exitoso atomic.Bool
+	w, _ := b.Subscribe("mod-a", bus.SensibilidadAmplia, nil, func(_ context.Context, s bus.Sobre) error {
+		n := llamadas[s.EventoID].Add(1)
+		if s.EventoID == "m1" || n == 1 {
+			return fmt.Errorf("falla")
+		}
+		m2Exitoso.Store(true)
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = w.Run(ctx) }()
+	for _, id := range []string{"m1", "m2"} {
+		if err := b.Publish(ctx, sobreDe(id, "G")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	limite := time.Now().Add(40 * time.Second)
+	for !m2Exitoso.Load() {
+		if time.Now().After(limite) {
+			t.Fatalf("m2 no pasó: llamadas m1=%d m2=%d, cuarentena=%v", llamadas["m1"].Load(), llamadas["m2"].Load(), b.Cuarentena())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got := llamadas["m1"].Load(); got != 5 {
+		t.Errorf("m1 corrió %d veces, se esperaban 5", got)
+	}
+	if got := llamadas["m2"].Load(); got != 2 {
+		t.Errorf("m2 corrió %d veces, se esperaban 2 (falla y pasa)", got)
+	}
+	if got := b.Cuarentena(); len(got) != 1 || got[0] != "m1" {
+		t.Errorf("Cuarentena = %v, se esperaba solo [m1]", got)
+	}
+}
+
+// TestDosReplicasNoCorrenElMismoGrupoALaVez: dos consumidores sobre la misma cola
+// (dos réplicas) con handler lento y visibilidad corta nunca ejecutan a la vez dos
+// mensajes del mismo grupo, y el grupo avanza en orden.
+//
+// Solo corre contra AWS real (BUS_AWS_REAL=1): moto no aplica la exclusión por
+// grupo de SQS FIFO cuando los consumidores ya esperan en long polling. Lo
+// comprobé con el SDK crudo, sin el adaptador: dos pollers a la espera y seis
+// mensajes del mismo grupo ejecutaron 2 a la vez en 5 de 5 corridas. Lo que el
+// adaptador aporta a esta garantía (un mensaje por recepción y un plazo del handler
+// menor que la visibilidad) está cubierto en aws_test.go.
+func TestDosReplicasNoCorrenElMismoGrupoALaVez(t *testing.T) {
+	if os.Getenv("BUS_AWS_REAL") != "1" {
+		t.Skip("el emulador no aplica la exclusión por grupo de SQS FIFO; correr contra AWS real con BUS_AWS_REAL=1")
+	}
+	sc, qc := clientes(t)
+	cfg := montar(t, sc, qc, []consumidorInfra{{"mod-a", bus.SensibilidadAmplia}})
+	b := Nuevo(sc, qc, bus.NuevoRegistry([]bus.TipoRegistrado{{Tipo: "viaje.creado", Version: 1}}), cfg)
+
+	var enCurso, maxEnCurso atomic.Int64
+	var mu sync.Mutex
+	var orden []string
+	h := func(_ context.Context, s bus.Sobre) error {
+		n := enCurso.Add(1)
+		for {
+			m := maxEnCurso.Load()
+			if n <= m || maxEnCurso.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+		enCurso.Add(-1)
+		mu.Lock()
+		orden = append(orden, s.EventoID)
+		mu.Unlock()
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for i := 0; i < 2; i++ {
+		w, _ := b.Subscribe("mod-a", bus.SensibilidadAmplia, nil, h)
+		go func() { _ = w.Run(ctx) }()
+	}
+	ids := []string{"g1", "g2", "g3", "g4", "g5", "g6"}
+	for _, id := range ids {
+		if err := b.Publish(ctx, sobreDe(id, "G")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	limite := time.Now().Add(30 * time.Second)
+	for {
+		mu.Lock()
+		n := len(orden)
+		mu.Unlock()
+		if n >= len(ids) {
+			break
+		}
+		if time.Now().After(limite) {
+			t.Fatalf("solo se entregaron %d de %d", n, len(ids))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if maxEnCurso.Load() != 1 {
+		t.Errorf("hubo %d handlers del mismo grupo a la vez, se esperaba 1", maxEnCurso.Load())
+	}
+	for i, id := range ids {
+		if orden[i] != id {
+			t.Fatalf("orden = %v, se esperaba %v", orden, ids)
+		}
 	}
 }

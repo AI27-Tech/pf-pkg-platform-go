@@ -22,20 +22,19 @@ type SQS interface {
 }
 
 const (
-	// loteMaximo es el máximo de mensajes por ReceiveMessage que permite SQS.
-	loteMaximo = 10
 	// esperaReintento es el tiempo entre intentos cuando ReceiveMessage falla. Run
 	// no termina por eso: un worker que devuelve error tumba al RunGroup entero.
 	esperaReintento = time.Second
-	// plazoBorrado es lo que se espera para borrar o enviar a la DLQ cuando el
+	// plazoAcuse es lo que se espera para borrar o enviar a la DLQ cuando el
 	// contexto ya se canceló: un handler que hizo commit debe poder acusar aun al
 	// apagar.
-	plazoBorrado = 5 * time.Second
+	plazoAcuse = 5 * time.Second
 	// grupoVenenoso es el grupo de la DLQ cuando el mensaje original no trae uno.
 	grupoVenenoso = "venenoso"
 )
 
-// consumidor es el consumidor durable de UN módulo: implementa worker.Worker.
+// consumidor es el consumidor durable de UN módulo: implementa worker.Worker. Un
+// solo goroutine (Run) toca sus campos, salvo ultimoErr, que también lee Ready.
 type consumidor struct {
 	b          *Bus
 	modulo     string
@@ -46,6 +45,11 @@ type consumidor struct {
 
 	mu        sync.Mutex
 	ultimoErr error // último fallo de ReceiveMessage; nil si el último intento fue bien
+
+	// porBorrar guarda los MessageId que ya están en la DLQ pero no se pudieron
+	// borrar de la cola. Si reaparecen, solo se reintenta el borrado: el handler
+	// no debe correr sobre un sobre que ya está en cuarentena.
+	porBorrar map[string]bool
 }
 
 func (c *consumidor) Name() string { return "bus-durable:" + c.modulo }
@@ -60,23 +64,38 @@ func (c *consumidor) Ready(context.Context) error {
 	return nil
 }
 
+// anotarRecepcion guarda el resultado del último ReceiveMessage y deja un log al
+// cambiar de estado (no uno por intento, para no inundar con un fallo permanente).
 func (c *consumidor) anotarRecepcion(err error) {
 	c.mu.Lock()
+	antes := c.ultimoErr
 	c.ultimoErr = err
 	c.mu.Unlock()
+	switch {
+	case err != nil && antes == nil:
+		c.b.cfg.Logger.Error("bus/aws: ReceiveMessage falla; se reintenta cada segundo",
+			"consumidor", c.modulo, "error", err)
+	case err == nil && antes != nil:
+		c.b.cfg.Logger.Info("bus/aws: ReceiveMessage se recuperó", "consumidor", c.modulo)
+	}
 }
 
 // Run recibe y entrega hasta que ctx se cancele y siempre devuelve nil. Un fallo de
 // SQS se reintenta y se refleja en Ready.
 //
-// shortcut: un solo ciclo por consumidor (los mensajes de un lote se entregan en
-// orden, uno tras otro), sube a varios ciclos o a un grupo por lote cuando la
-// medición de un módulo muestre que no alcanza.
+// Recibe UN mensaje por llamada. Con un lote, los mensajes que esperan su turno ya
+// sumaron recepciones y siguen en vuelo: inflan el contador de intentos (un
+// mensaje sano llegaría a la DLQ sin haber corrido) y pueden reaparecer mientras
+// esta réplica aún procesa el lote, y entonces otra réplica correría el mismo
+// grupo a la vez.
+//
+// shortcut: una llamada de SQS por mensaje y un solo ciclo por consumidor, sube a
+// lotes o a varios ciclos cuando la medición de un módulo muestre que no alcanza.
 func (c *consumidor) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		out, err := c.b.sqs.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
 			QueueUrl:            ptr(c.cola.URL),
-			MaxNumberOfMessages: loteMaximo,
+			MaxNumberOfMessages: 1,
 			WaitTimeSeconds:     int32(c.b.cfg.EsperaLarga / time.Second),
 			VisibilityTimeout:   int32(c.b.cfg.Visibilidad / time.Second),
 			MessageSystemAttributeNames: []sqstypes.MessageSystemAttributeName{
@@ -96,39 +115,34 @@ func (c *consumidor) Run(ctx context.Context) error {
 			continue
 		}
 		c.anotarRecepcion(nil)
-		c.entregarLote(ctx, out.Messages)
+		for _, m := range out.Messages {
+			c.procesar(ctx, m)
+		}
 	}
 	return nil
 }
 
-// entregarLote procesa los mensajes en el orden recibido. Si un mensaje falla, los
-// siguientes de SU grupo se saltan (reaparecen tras la visibilidad) para no
-// romper el orden por agregado; los de otros grupos siguen.
-func (c *consumidor) entregarLote(ctx context.Context, mensajes []sqstypes.Message) {
-	bloqueados := map[string]bool{}
-	for _, m := range mensajes {
-		if ctx.Err() != nil {
-			return
+// procesar entrega un mensaje y lo acusa según el resultado. Si el mensaje queda
+// en la cola, reaparece al vencer la visibilidad y SQS FIFO no entrega otro de su
+// grupo mientras tanto.
+func (c *consumidor) procesar(ctx context.Context, m sqstypes.Message) {
+	grupo := m.Attributes[string(sqstypes.MessageSystemAttributeNameMessageGroupId)]
+	id := ptrVal(m.MessageId)
+	if c.porBorrar[id] {
+		if c.borrar(ctx, m) == nil {
+			delete(c.porBorrar, id)
 		}
-		grupo := m.Attributes[string(sqstypes.MessageSystemAttributeNameMessageGroupId)]
-		if bloqueados[grupo] {
-			continue
-		}
-		if !c.procesar(ctx, m, grupo) {
-			bloqueados[grupo] = true
-		}
+		return
 	}
-}
 
-// procesar entrega un mensaje y lo acusa según el resultado. Devuelve false si el
-// mensaje quedó en la cola para reintento (el grupo no debe avanzar).
-func (c *consumidor) procesar(ctx context.Context, m sqstypes.Message, grupo string) bool {
 	var s bus.Sobre
 	if err := json.Unmarshal([]byte(ptrVal(m.Body)), &s); err != nil {
-		return c.aCuarentena(ctx, m, grupo, "", "cuerpo ilegible")
+		c.aCuarentena(ctx, m, grupo, "", "cuerpo ilegible")
+		return
 	}
 	if !c.b.reg.Allowed(s.Tipo, s.Version) {
-		return c.aCuarentena(ctx, m, grupo, s.EventoID, "tipo o versión no registrado")
+		c.aCuarentena(ctx, m, grupo, s.EventoID, "tipo o versión no registrado")
+		return
 	}
 	sens := s.Sensibilidad
 	if sens == "" {
@@ -136,20 +150,39 @@ func (c *consumidor) procesar(ctx context.Context, m sqstypes.Message, grupo str
 	}
 	if sens != c.superficie {
 		// Un sobre sensible en una cola amplia (o al revés) nunca llega al handler.
-		return c.aCuarentena(ctx, m, grupo, s.EventoID, "superficie distinta a la de la cola")
+		c.aCuarentena(ctx, m, grupo, s.EventoID, "superficie distinta a la de la cola")
+		return
 	}
 	if !c.acepta(s.Tipo) {
 		// La política de filtro de SNS debió dejarlo fuera. Se acusa sin entregar.
-		return c.borrar(ctx, m)
+		_ = c.borrar(ctx, m)
+		return
 	}
 
-	if err := c.handler(ctx, s); err != nil {
-		if c.intento(m) >= c.b.cfg.MaxIntentos {
-			return c.aCuarentena(ctx, m, grupo, s.EventoID, "agotó los intentos")
-		}
-		return false // reaparece al vencer la visibilidad
+	// El handler corre con un plazo menor que la visibilidad: si tarda más, el
+	// mensaje reaparecería y otra réplica lo entregaría mientras este sigue.
+	hctx, cancel := context.WithTimeout(ctx, c.b.cfg.Visibilidad*4/5)
+	err := c.handler(hctx, s)
+	cancel()
+	if err == nil {
+		// El handler ya hizo commit. Si el borrado falla, el mensaje reaparece y se
+		// entrega otra vez: lo cubre la idempotencia del handler.
+		_ = c.borrar(ctx, m)
+		return
 	}
-	return c.borrar(ctx, m)
+	if ctx.Err() != nil {
+		// Se está apagando: el fallo es del cierre, no del sobre. No cuenta como
+		// intento fallido ni lo manda a cuarentena.
+		return
+	}
+	intento := c.intento(m)
+	// Solo el tipo del error: el texto de un error del módulo podría traer datos del
+	// sobre y los diagnósticos nunca llevan payload (ADR 29 §4).
+	c.b.cfg.Logger.Warn("bus/aws: el handler falló",
+		"consumidor", c.modulo, "evento_id", s.EventoID, "tipo", s.Tipo, "intento", intento, "error_tipo", fmt.Sprintf("%T", err))
+	if intento >= c.b.cfg.MaxIntentos {
+		c.aCuarentena(ctx, m, grupo, s.EventoID, "agotó los intentos")
+	}
 }
 
 func (c *consumidor) acepta(tipo string) bool {
@@ -173,32 +206,34 @@ func (c *consumidor) intento(m sqstypes.Message) int {
 	return n
 }
 
-// borrar acusa el mensaje. Si el borrado falla, el mensaje reaparece y se entrega
-// otra vez: es lo que cubre la idempotencia del handler. Devuelve true porque el
-// grupo puede avanzar (el handler ya hizo commit).
-func (c *consumidor) borrar(ctx context.Context, m sqstypes.Message) bool {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), plazoBorrado)
+// borrar acusa el mensaje con un contexto propio: un handler que hizo commit debe
+// poder acusar aunque ctx ya se haya cancelado por el apagado.
+func (c *consumidor) borrar(ctx context.Context, m sqstypes.Message) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), plazoAcuse)
 	defer cancel()
-	if _, err := c.b.sqs.DeleteMessage(ctx, &sqs.DeleteMessageInput{
+	_, err := c.b.sqs.DeleteMessage(ctx, &sqs.DeleteMessageInput{
 		QueueUrl:      ptr(c.cola.URL),
 		ReceiptHandle: m.ReceiptHandle,
-	}); err != nil {
-		c.b.cfg.Logger.Warn("bus/aws: no se pudo borrar un mensaje ya entregado; se entregará otra vez",
+	})
+	if err != nil {
+		c.b.cfg.Logger.Warn("bus/aws: no se pudo borrar un mensaje; se reintentará al reaparecer",
 			"consumidor", c.modulo, "mensaje_id", ptrVal(m.MessageId), "error", err)
 	}
-	return true
+	return err
 }
 
 // aCuarentena envía el mensaje a la DLQ y DESPUÉS lo borra de la cola (ADR 29 §4:
 // la cuarentena se confirma antes de que el grupo avance). Si el envío falla, el
 // mensaje se queda y se reintenta al reaparecer. El MessageId original sirve de
-// MessageDeduplicationId: reintentar el envío no duplica el mensaje en la DLQ.
-// Solo se anotan metadatos, nunca el payload.
-func (c *consumidor) aCuarentena(ctx context.Context, m sqstypes.Message, grupo, eventoID, motivo string) bool {
+// MessageDeduplicationId: reintentar el envío no duplica el mensaje en la DLQ
+// dentro de la ventana de deduplicación de SNS y SQS (5 min). Si el envío funcionó
+// y el borrado no, el MessageId queda en porBorrar y al reaparecer solo se
+// reintenta el borrado. Solo se anotan metadatos, nunca el payload.
+func (c *consumidor) aCuarentena(ctx context.Context, m sqstypes.Message, grupo, eventoID, motivo string) {
 	if grupo == "" {
 		grupo = grupoVenenoso
 	}
-	envio, cancel := context.WithTimeout(context.WithoutCancel(ctx), plazoBorrado)
+	envio, cancel := context.WithTimeout(context.WithoutCancel(ctx), plazoAcuse)
 	defer cancel()
 	if _, err := c.b.sqs.SendMessage(envio, &sqs.SendMessageInput{
 		QueueUrl:               ptr(c.cola.DLQURL),
@@ -208,7 +243,7 @@ func (c *consumidor) aCuarentena(ctx context.Context, m sqstypes.Message, grupo,
 	}); err != nil {
 		c.b.cfg.Logger.Error("bus/aws: no se pudo enviar un mensaje a la DLQ; se reintentará",
 			"consumidor", c.modulo, "mensaje_id", ptrVal(m.MessageId), "error", err)
-		return false
+		return
 	}
 	if eventoID == "" {
 		eventoID = ptrVal(m.MessageId)
@@ -216,7 +251,12 @@ func (c *consumidor) aCuarentena(ctx context.Context, m sqstypes.Message, grupo,
 	c.b.registrarCuarentena(c.modulo, eventoID)
 	c.b.cfg.Logger.Warn("bus/aws: sobre en cuarentena",
 		"consumidor", c.modulo, "motivo", motivo, "evento_id", eventoID, "intento", c.intento(m))
-	return c.borrar(ctx, m)
+	if c.borrar(ctx, m) != nil {
+		if c.porBorrar == nil {
+			c.porBorrar = map[string]bool{}
+		}
+		c.porBorrar[ptrVal(m.MessageId)] = true
+	}
 }
 
 func ptrVal[T any](p *T) T {

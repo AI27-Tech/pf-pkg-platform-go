@@ -15,7 +15,10 @@
 // Cómo se traducen las garantías del puerto (las verifica bus/bustest):
 //   - Orden por agregado: MessageGroupId = Registry.OrderingKey. Una cola FIFO no
 //     entrega un mensaje de un grupo mientras otro del mismo grupo está en vuelo.
-//   - Acuse tras commit: DeleteMessage solo cuando el handler devuelve nil.
+//   - Acuse tras commit: DeleteMessage solo cuando el handler devuelve nil. Se
+//     recibe UN mensaje por llamada y el handler corre con un plazo menor que la
+//     visibilidad: así ningún mensaje reaparece (y se entrega a otra réplica)
+//     mientras esta lo procesa, y los intentos solo cuentan entregas reales.
 //   - Reintentos y cuarentena: el adaptador cuenta las entregas con
 //     ApproximateReceiveCount. Al fallar la entrega número MaxIntentos, envía el
 //     mensaje a la DLQ y lo borra de la cola. La política de redrive de la cola
@@ -67,8 +70,9 @@ type Config struct {
 	// MaxIntentos es el número de entregas tras el cual un sobre que sigue
 	// fallando va a cuarentena. Default 5 (ADR 29 §4).
 	MaxIntentos int
-	// Visibilidad es cuánto tarda en reaparecer un mensaje no borrado. Debe cubrir
-	// el peor caso del handler más su commit. Default 30 s.
+	// Visibilidad es cuánto tarda en reaparecer un mensaje no borrado. El handler
+	// corre con un plazo del 80 % de este valor: un handler más lento falla y se
+	// reintenta. Default 30 s.
 	Visibilidad time.Duration
 	// EsperaLarga es la espera de cada ReceiveMessage (long polling). Default 20 s,
 	// el máximo de SQS.
@@ -149,7 +153,11 @@ func (b *Bus) Publish(ctx context.Context, s bus.Sobre) error {
 	if s.Sensibilidad == "" {
 		s.Sensibilidad = bus.SensibilidadAmplia
 	}
-	tema, err := b.tema(s.Sensibilidad)
+	if s.Sensibilidad != bus.SensibilidadAmplia && s.Sensibilidad != bus.SensibilidadRestringida {
+		b.descartarDelProductor(s, "sensibilidad desconocida", 0)
+		return nil
+	}
+	tema, err := b.tema(s.Sensibilidad) // sin tema = error de configuración, no del sobre
 	if err != nil {
 		return err
 	}
@@ -159,8 +167,8 @@ func (b *Bus) Publish(ctx context.Context, s bus.Sobre) error {
 		return nil
 	}
 	grupo := b.reg.OrderingKey(s)
-	if grupo == "" || s.EventoID == "" {
-		b.descartarDelProductor(s, "falta clave de orden o EventoID", 0)
+	if !idFIFOValido(grupo) || !idFIFOValido(s.EventoID) {
+		b.descartarDelProductor(s, "clave de orden o EventoID inválido para SNS FIFO", 0)
 		return nil
 	}
 
@@ -168,8 +176,11 @@ func (b *Bus) Publish(ctx context.Context, s bus.Sobre) error {
 	if err != nil {
 		return fmt.Errorf("serializando sobre %q: %w", s.EventoID, err)
 	}
-	if len(cuerpo) > b.cfg.MaxSobreBytes {
-		b.descartarDelProductor(s, "excede MaxSobreBytes", len(cuerpo))
+	version := strconv.Itoa(s.Version)
+	// El límite de SNS cuenta también los atributos del mensaje (nombre, tipo y valor).
+	tamano := len(cuerpo) + len(atributoTipo) + len("String") + len(s.Tipo) + len(atributoVersion) + len("Number") + len(version)
+	if tamano > b.cfg.MaxSobreBytes {
+		b.descartarDelProductor(s, "excede MaxSobreBytes", tamano)
 		return nil
 	}
 
@@ -181,7 +192,7 @@ func (b *Bus) Publish(ctx context.Context, s bus.Sobre) error {
 		MessageAttributes: map[string]snstypes.MessageAttributeValue{
 			// La política de filtro de cada suscripción filtra por "tipo".
 			atributoTipo:    {DataType: ptr("String"), StringValue: ptr(s.Tipo)},
-			atributoVersion: {DataType: ptr("Number"), StringValue: ptr(strconv.Itoa(s.Version))},
+			atributoVersion: {DataType: ptr("Number"), StringValue: ptr(version)},
 		},
 	})
 	if err != nil {
@@ -196,6 +207,22 @@ const (
 	atributoTipo    = "tipo"
 	atributoVersion = "version"
 )
+
+// idFIFOValido indica si un MessageGroupId o MessageDeduplicationId lo acepta SNS
+// FIFO: de 1 a 128 caracteres ASCII imprimibles sin espacio (alfanuméricos y
+// signos de puntuación). Una clave de orden con espacio o acentos se rechaza
+// siempre: se descarta en el productor en lugar de reintentarla para siempre.
+func idFIFOValido(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x21 || id[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 func (b *Bus) tema(sens bus.Sensibilidad) (string, error) {
 	var tema string
@@ -234,10 +261,18 @@ func (b *Bus) Cuarentena() []string {
 	return out
 }
 
+// maxCuarentenaEnMemoria acota la lista por módulo: una tormenta de descartes no
+// debe crecer sin tope. Se conservan los más recientes.
+const maxCuarentenaEnMemoria = 1000
+
 func (b *Bus) registrarCuarentena(modulo, eventoID string) {
 	b.mu.Lock()
-	b.cuarentena[modulo] = append(b.cuarentena[modulo], eventoID)
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	ids := append(b.cuarentena[modulo], eventoID)
+	if len(ids) > maxCuarentenaEnMemoria {
+		ids = ids[len(ids)-maxCuarentenaEnMemoria:]
+	}
+	b.cuarentena[modulo] = ids
 }
 
 // Subscribe crea el consumidor durable del módulo durableName sobre la superficie
