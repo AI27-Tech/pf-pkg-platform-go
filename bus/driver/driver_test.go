@@ -48,7 +48,7 @@ func TestLeerAWS(t *testing.T) {
 		EnvAWSTemaAmplia: "arn:amplia", EnvAWSTemaRestringida: "arn:restringida", EnvRedisURL: "redis://h:6379/0",
 		EnvAWSColas: `{"reportes":{"url":"https://sqs/reportes.fifo","dlq_url":"https://sqs/reportes-dlq.fifo"},"operacion":{"url":"u2","dlq_url":"d2"}}`,
 	}
-	cfg, redisURL, err := leerAWS(entorno(base))
+	cfg, redisURL, err := leerAWS(entorno(base), true)
 	if err != nil {
 		t.Fatalf("leerAWS: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestLeerAWS(t *testing.T) {
 				env[k] = v
 			}
 			env[EnvAWSColas] = c.colas
-			if _, _, err := leerAWS(entorno(env)); err == nil || !strings.Contains(err.Error(), c.msg) {
+			if _, _, err := leerAWS(entorno(env), true); err == nil || !strings.Contains(err.Error(), c.msg) {
 				t.Errorf("err = %v, se esperaba que contuviera %q", err, c.msg)
 			}
 		})
@@ -160,5 +160,59 @@ func TestMemoryAvisaQueNoCruzaProcesos(t *testing.T) {
 	}
 	if l := buf.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "no cruza procesos") {
 		t.Errorf("sin aviso de que memory no cruza procesos: %q", l)
+	}
+}
+
+// SinDifusion: el servicio que no difunde no necesita Redis. Con aws, REDIS_URL deja
+// de ser obligatoria, y con cualquier driver el Broadcaster queda en nil.
+func TestSinDifusionNoPideRedis(t *testing.T) {
+	base := map[string]string{
+		EnvAWSTemaAmplia: "arn:amplia", EnvAWSTemaRestringida: "arn:restringida",
+		EnvAWSColas: `{"procesamiento":{"url":"u","dlq_url":"d"}}`,
+	}
+	if _, _, err := leerAWS(entorno(base), false); err != nil {
+		t.Errorf("sin difusión no debe pedir REDIS_URL: %v", err)
+	}
+	if _, _, err := leerAWS(entorno(base), true); err == nil || !strings.Contains(err.Error(), "REDIS_URL") {
+		t.Errorf("con difusión sí debe pedir REDIS_URL: %v", err)
+	}
+}
+
+func TestSinDifusionDejaElBroadcasterEnNil(t *testing.T) {
+	p, cerrar, err := Abrir(context.Background(), registro(), entorno(map[string]string{EnvDriver: "memory"}), SinDifusion())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cerrar()
+	if p.Publisher == nil || p.Subscriber == nil {
+		t.Error("el bus durable debe seguir entregándose")
+	}
+	if p.Broadcaster != nil {
+		t.Error("con SinDifusion el Broadcaster debe quedar en nil")
+	}
+}
+
+// Con SinDifusion, aws ignora REDIS_URL aunque venga: ni la valida ni la abre. Una
+// URL inválida no da error ni se repite en ningún mensaje, y una válida pero
+// inaccesible no hace fallar el arranque (no hay PING).
+func TestSinDifusionIgnoraRedisURLPresente(t *testing.T) {
+	for nombre, url := range map[string]string{
+		"inválida con clave":   "redis://usr:S3CRETO@host:abc/0",
+		"válida e inaccesible": "redis://127.0.0.1:1/0",
+	} {
+		t.Run(nombre, func(t *testing.T) {
+			env := map[string]string{
+				EnvDriver: "aws", EnvAWSTemaAmplia: "arn:amplia", EnvAWSTemaRestringida: "arn:restringida",
+				EnvAWSColas: `{"procesamiento":{"url":"u","dlq_url":"d"}}`, EnvRedisURL: url,
+			}
+			p, cerrar, err := Abrir(context.Background(), registro(), entorno(env), SinDifusion())
+			if err != nil {
+				t.Fatalf("SinDifusion no debe tocar Redis: %v", err)
+			}
+			defer cerrar()
+			if p.Broadcaster != nil || p.Publisher == nil || p.Subscriber == nil {
+				t.Errorf("puertos = %+v", p)
+			}
+		})
 	}
 }

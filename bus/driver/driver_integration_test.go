@@ -28,7 +28,10 @@ import (
 	"github.com/AI27-Tech/pf-pkg-platform-go/bus"
 )
 
-func TestAWSDeExtremoAExtremo(t *testing.T) {
+// infraAWS crea en el emulador los dos temas y la cola "mod-a" con su DLQ, suscrita en
+// entrega cruda, y devuelve las variables de entorno (sin REDIS_URL).
+func infraAWS(t *testing.T) map[string]string {
+	t.Helper()
 	ctx := context.Background()
 	cfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
@@ -63,11 +66,16 @@ func TestAWSDeExtremoAExtremo(t *testing.T) {
 		t.Fatal(err)
 	}
 	colas, _ := json.Marshal(map[string]colaJSON{"mod-a": {URL: awssdk.ToString(q.QueueUrl), DLQURL: awssdk.ToString(dlq.QueueUrl)}})
-
-	env := map[string]string{
+	return map[string]string{
 		EnvDriver: "aws", EnvAWSTemaAmplia: awssdk.ToString(tema.TopicArn), EnvAWSTemaRestringida: awssdk.ToString(restringida.TopicArn),
-		EnvAWSColas: string(colas), EnvRedisURL: os.Getenv("REDIS_URL"),
+		EnvAWSColas: string(colas),
 	}
+}
+
+func TestAWSDeExtremoAExtremo(t *testing.T) {
+	ctx := context.Background()
+	env := infraAWS(t)
+	env[EnvRedisURL] = os.Getenv("REDIS_URL")
 	reg := bus.NuevoRegistry([]bus.TipoRegistrado{{Tipo: "viaje.creado", Version: 1}, {Tipo: "sesion.revocada", Version: 1}})
 	p, cerrar, err := Abrir(ctx, reg, func(k string) string { return env[k] })
 	if err != nil {
@@ -133,5 +141,46 @@ func TestAWSFallaAlArrancarSiRedisNoResponde(t *testing.T) {
 	defer cancel()
 	if _, _, err := Abrir(ctx, bus.NuevoRegistry(nil), func(k string) string { return env[k] }); err == nil {
 		t.Fatal("debió fallar con Redis inaccesible")
+	}
+}
+
+// Un servicio que no difunde (tracking) abre el bus durable sin Redis: sin REDIS_URL,
+// el Broadcaster es nil y publicar por SNS y recibir por SQS funciona.
+func TestAWSSinDifusionNoNecesitaRedis(t *testing.T) {
+	ctx := context.Background()
+	env := infraAWS(t)
+	reg := bus.NuevoRegistry([]bus.TipoRegistrado{{Tipo: "viaje.creado", Version: 1}})
+	p, cerrar, err := Abrir(ctx, reg, func(k string) string { return env[k] }, SinDifusion())
+	if err != nil {
+		t.Fatalf("Abrir sin Redis: %v", err)
+	}
+	defer cerrar()
+	if p.Broadcaster != nil {
+		t.Error("el Broadcaster debe ser nil")
+	}
+
+	llegada := make(chan string, 1)
+	w, err := p.Subscriber.Subscribe("mod-a", bus.SensibilidadAmplia, nil, func(_ context.Context, s bus.Sobre) error {
+		llegada <- s.EventoID
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _ = w.Run(rctx) }()
+	time.Sleep(300 * time.Millisecond)
+	s := bus.Sobre{EventoID: "e-sd", Tipo: "viaje.creado", Version: 1, AgregadoID: "V1", OcurridoEn: time.Now().UTC(), Payload: []byte(`{}`)}
+	if err := p.Publisher.Publish(rctx, s); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-llegada:
+		if got != "e-sd" {
+			t.Errorf("llegó %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("el evento no llegó por SNS y SQS")
 	}
 }
