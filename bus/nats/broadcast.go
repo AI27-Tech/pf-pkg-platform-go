@@ -14,7 +14,9 @@ package nats
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	neturl "net/url"
 	"strings"
 
 	"github.com/nats-io/nats.go"
@@ -47,19 +49,26 @@ var _ bus.Broadcaster = (*Conexion)(nil)
 // y devuelve la Conexion lista para usarse. El llamador debe cerrarla con
 // Cerrar. opciones permite inyectar ajustes de nats.go (credenciales, TLS,
 // nombre); puede ir vacío.
-func Conectar(url string, opciones ...nats.Option) (*Conexion, error) {
-	nc, err := nats.Connect(url, opciones...)
+func Conectar(urls string, opciones ...nats.Option) (*Conexion, error) {
+	nc, err := nats.Connect(urls, opciones...)
 	if err != nil {
-		return nil, fmt.Errorf("conectando a NATS: %s", sinURL(err.Error(), url))
+		return nil, fmt.Errorf("conectando a NATS: %s", sinURL(err, urls))
 	}
 	return &Conexion{nc: nc}, nil
 }
 
-// sinURL quita de un mensaje de error cada URL de la lista (separadas por coma, como
-// las acepta nats.Connect). Una URL mal formada vuelve completa, con su usuario y su
-// clave, en el error de url.Parse, y el error acaba en logs. Se pierde el %w del
-// error original a propósito: lo envuelve con el mismo texto.
-func sinURL(msg, urls string) string {
+// sinURL devuelve el texto del error sin la URL con su usuario y su clave, que acaban
+// en el log de arranque. Una URL mal formada vuelve completa en el error de url.Parse,
+// y lo hace CITADA con %q: una clave con comillas, barras, caracteres de control o
+// invisibles ya no coincide con el texto crudo, así que reemplazarlo no basta. Por eso
+// de un *url.Error se usa solo la causa (nunca la URL), y como segunda red se quita del
+// texto cada URL de la lista (separadas por coma, como las acepta nats.Connect).
+func sinURL(err error, urls string) string {
+	msg := err.Error()
+	var ue *neturl.Error
+	if errors.As(err, &ue) {
+		msg = ue.Op + ": " + ue.Err.Error()
+	}
 	for _, u := range append(strings.Split(urls, ","), urls) {
 		if u = strings.TrimSpace(u); u != "" {
 			msg = strings.ReplaceAll(msg, u, "<url>")
