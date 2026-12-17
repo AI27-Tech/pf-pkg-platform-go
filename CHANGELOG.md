@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## 2026-12-17 17:10 — bus: `bus/driver` elige el adaptador del bus al arrancar (E0-T13)
+
+**Resumen:** nuevo paquete `bus/driver` con `Abrir(ctx, registry, getenv)`. Lee `BUS_DRIVER` y devuelve los tres puertos del bus (`Publisher`, `Subscriber`, `Broadcaster`) y un cierre. Lo usarán `core`, `mensajeria` y `realtime` (paso 5 de E0-T13) en lugar de repetir cada uno la lectura de variables y la construcción de los clientes de AWS.
+
+**Compatibilidad:** compatible hacia atrás (paquete nuevo). Sin `BUS_DRIVER` se comporta como hoy: NATS, y exige `NATS_URL`. Importar `bus/driver` compila todos los adaptadores; un servicio que use solo uno puede construirlo directo con `bus/nats`, `bus/aws` o `bus/redis`. `go.mod` no cambia.
+
+**Variables de entorno:**
+- `BUS_DRIVER`: `nats` (default), `aws` o `memory` (solo desarrollo y pruebas; no cruza procesos).
+- `NATS_URL` con `nats`.
+- Con `aws`: `BUS_AWS_TEMA_AMPLIA` y `BUS_AWS_TEMA_RESTRINGIDA` (ARN de los temas SNS FIFO), `BUS_AWS_COLAS` (JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}`, hasta 64 KiB) y `REDIS_URL` (la difusión). Credenciales y región, por la cadena estándar de AWS (rol de la tarea, `AWS_REGION`).
+
+**Comportamiento:** falla al arrancar si NATS no responde (como hoy), si Redis no responde al PING con `aws`, o si falta configuración, y en ese caso lista de una vez todo lo que falta, en orden alfabético. Con `aws` **no** valida los ARN, que las colas existan ni las credenciales: eso aparece en la primera publicación o recepción (`Ready` del consumidor refleja un fallo de SQS; un tema inexistente solo se ve al publicar). Validarlo al arrancar pide permisos de lectura que el rol mínimo de `bus/aws` no tiene; queda como decisión abierta. Un consumidor que el servicio usa y falta en `BUS_AWS_COLAS` falla al construir el módulo (`Subscribe`), uno a la vez; los nombres de más no generan aviso.
+
+**Mensajes de error sin credenciales:** `REDIS_URL` mal formada ya no repite la URL en el error, y `busnats.Conectar` ya no incluye la URL de NATS (podían traer usuario y clave y acaban en logs). El texto del error de `Conectar` cambia: ya no lleva la URL.
+
+**Al adoptarlo:** `mensajeria` y `realtime` usan hoy `bus/memory` sin variables; con `Abrir`, sin `BUS_DRIVER` pasarían a NATS y exigirían `NATS_URL`. Su despliegue actual debe fijar `BUS_DRIVER=memory` hasta que corran sobre AWS. `memory` deja un aviso (`WARN`) en el log: en producción el outbox marcaría como publicado lo que nunca sale del proceso. `core` debe dejar de exigir `NATS_URL` siempre.
+
+**Cambios:**
+- `bus/driver/driver.go`, con `Abrir` y `Puertos`.
+- `bus/driver/driver_test.go`: errores de configuración (driver desconocido, default NATS, faltantes, JSON de colas inválido, cola sin DLQ, sin colas, tope de tamaño) y el driver `memory`.
+- `bus/driver/driver_integration_test.go` (etiquetas `aws` y `redis`): `Abrir` con `aws` de punta a punta contra moto y Redis (publicar por SNS y recibir por SQS, difundir por Redis, el cierre cierra Redis) y falla al arrancar con Redis caído.
+- `bus/driver/driver_nats_test.go` (etiqueta `nats`): el camino por defecto contra NATS real (los tres puertos entregan, el cierre cierra la conexión) y que un broker caído no filtre la URL.
+- `bus/nats/broadcast.go`: el error de `Conectar` ya no incluye la URL.
+
 ## 2026-12-16 15:30 — bus: adaptador de SNS FIFO + SQS FIFO (`bus/aws`) (E0-T13)
 
 **Resumen:** nuevo adaptador `bus/aws` de `bus.Publisher` y `bus.Subscriber` sobre SNS FIFO y SQS FIFO (ADR 37 §5, ADR 29), la contraparte en AWS de `bus/nats`. Con `bus/redis` (difusión) completa lo que E0-T13 pide para correr el bus en AWS. No lo usa ningún servicio todavía: el cableado en `core`, `mensajeria` y `realtime` es el paso siguiente.
