@@ -68,12 +68,35 @@ type Puertos struct {
 	Broadcaster bus.Broadcaster
 }
 
+// Opcion ajusta Abrir.
+type Opcion func(*opciones)
+
+type opciones struct{ sinDifusion bool }
+
+// SinDifusion es para el servicio que solo usa el bus durable (publicar su outbox y
+// consumir) y nunca difunde a las réplicas, como tracking: Puertos.Broadcaster
+// queda en nil con cualquier driver y con "aws" no se pide ni se abre Redis
+// (REDIS_URL deja de ser obligatoria).
+func SinDifusion() Opcion { return func(o *opciones) { o.sinDifusion = true } }
+
 // Abrir construye los puertos del bus según BUS_DRIVER. getenv suele ser
 // os.Getenv; se inyecta para probar sin tocar el entorno. Devuelve un cierre que
 // drena y cierra las conexiones al apagar. Falla al arrancar si el transporte no
 // responde (el bus es parte del camino de datos) o si falta configuración, y lista
 // todo lo que falta de una vez.
-func Abrir(ctx context.Context, reg bus.Registry, getenv func(string) string) (Puertos, func(), error) {
+func Abrir(ctx context.Context, reg bus.Registry, getenv func(string) string, opts ...Opcion) (Puertos, func(), error) {
+	var o opciones
+	for _, f := range opts {
+		f(&o)
+	}
+	p, cerrar, err := abrir(ctx, reg, getenv, o)
+	if err == nil && o.sinDifusion {
+		p.Broadcaster = nil
+	}
+	return p, cerrar, err
+}
+
+func abrir(ctx context.Context, reg bus.Registry, getenv func(string) string, o opciones) (Puertos, func(), error) {
 	d := strings.TrimSpace(getenv(EnvDriver))
 	if d == "" {
 		d = driverNATS
@@ -82,7 +105,7 @@ func Abrir(ctx context.Context, reg bus.Registry, getenv func(string) string) (P
 	case driverNATS:
 		return abrirNATS(reg, getenv)
 	case driverAWS:
-		return abrirAWS(ctx, reg, getenv)
+		return abrirAWS(ctx, reg, getenv, o)
 	case driverMemoria:
 		// En producción el outbox marcaría como publicado lo que nunca sale del proceso.
 		slog.Warn("BUS_DRIVER=memory: el bus no cruza procesos; solo para desarrollo y pruebas")
@@ -117,8 +140,8 @@ type colaJSON struct {
 	DLQURL string `json:"dlq_url"`
 }
 
-func abrirAWS(ctx context.Context, reg bus.Registry, getenv func(string) string) (Puertos, func(), error) {
-	cfg, redisURL, err := leerAWS(getenv)
+func abrirAWS(ctx context.Context, reg bus.Registry, getenv func(string) string, o opciones) (Puertos, func(), error) {
+	cfg, redisURL, err := leerAWS(getenv, !o.sinDifusion)
 	if err != nil {
 		return Puertos{}, func() {}, err
 	}
@@ -126,6 +149,10 @@ func abrirAWS(ctx context.Context, reg bus.Registry, getenv func(string) string)
 	awsCfg, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
 		return Puertos{}, func() {}, fmt.Errorf("cargar la configuración de AWS: %w", err)
+	}
+	if o.sinDifusion {
+		b := busaws.Nuevo(sns.NewFromConfig(awsCfg), sqs.NewFromConfig(awsCfg), reg, cfg)
+		return Puertos{Publisher: b, Subscriber: b}, func() {}, nil
 	}
 	opts, err := goredis.ParseURL(redisURL)
 	if err != nil {
@@ -145,14 +172,14 @@ func abrirAWS(ctx context.Context, reg bus.Registry, getenv func(string) string)
 
 // leerAWS valida y arma la configuración de bus/aws. Es pura (sin red) para
 // probarla; devuelve también la URL de Redis.
-func leerAWS(getenv func(string) string) (busaws.Config, string, error) {
+func leerAWS(getenv func(string) string, conRedis bool) (busaws.Config, string, error) {
 	var faltan []string
 	tema1, tema2 := getenv(EnvAWSTemaAmplia), getenv(EnvAWSTemaRestringida)
 	colasJSON, redisURL := getenv(EnvAWSColas), getenv(EnvRedisURL)
 	for nombre, valor := range map[string]string{
 		EnvAWSTemaAmplia: tema1, EnvAWSTemaRestringida: tema2, EnvAWSColas: colasJSON, EnvRedisURL: redisURL,
 	} {
-		if valor == "" {
+		if valor == "" && (nombre != EnvRedisURL || conRedis) {
 			faltan = append(faltan, nombre)
 		}
 	}
