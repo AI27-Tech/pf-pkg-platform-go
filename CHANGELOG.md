@@ -1,5 +1,66 @@
 # CHANGELOG
 
+## 2026-12-16 15:30 — bus: adaptador de SNS FIFO + SQS FIFO (`bus/aws`) (E0-T13)
+
+**Resumen:** nuevo adaptador `bus/aws` de `bus.Publisher` y `bus.Subscriber` sobre SNS FIFO y SQS FIFO (ADR 37 §5, ADR 29), la contraparte en AWS de `bus/nats`. Con `bus/redis` (difusión) completa lo que E0-T13 pide para correr el bus en AWS. No lo usa ningún servicio todavía: el cableado en `core`, `mensajeria` y `realtime` es el paso siguiente.
+
+**Compatibilidad:** compatible hacia atrás (paquete nuevo). `go.mod` suma `aws-sdk-go-v2` (`sns`, `sqs`, y `config` y `credentials` solo para las pruebas con etiqueta `aws`). Un servicio compila únicamente lo que importa.
+
+**Cambios:**
+- `bus/aws/aws.go`: `Nuevo(sns, sqs, registry, Config)`, `Publish`, `Subscribe`, `Cuarentena`. `Config` recibe los ARN de los dos temas, la cola y la DLQ de cada consumidor, `MaxIntentos` (5), `Visibilidad` (30 s), `EsperaLarga` (20 s), `MaxSobreBytes` (256 KiB) y un `slog.Logger`. El adaptador no crea temas ni colas: los crea la infraestructura como código.
+- `bus/aws/consumidor.go`: el consumidor durable. Recibe UN mensaje por llamada (con lotes, los que esperan su turno suman recepciones sin entregarse, inflan el contador de intentos y pueden reaparecer mientras otra réplica procesa el mismo grupo) y corre el handler con un plazo del 80 % de la visibilidad. Acusa (`DeleteMessage`) solo tras el commit del handler, con un contexto propio para que acuse aun durante el apagado. Si el handler falla porque se está apagando, no cuenta como intento ni va a la DLQ. Al fallar la entrega número `MaxIntentos` (cuenta con `ApproximateReceiveCount`), envía el mensaje a la DLQ y después lo borra; si el envío funcionó y el borrado falló, al reaparecer solo reintenta el borrado y no vuelve a correr el handler (mientras el proceso siga vivo: la marca vive en memoria; tras un reinicio el handler idempotente vuelve a correr y la DLQ puede recibir un duplicado pasados 5 min, que el redrive tolera). Un cuerpo ilegible, un tipo o versión no registrado o una superficie distinta van a la DLQ sin llamar al handler.
+- `Run` no termina si SQS falla: reintenta cada 1 s y `Ready` refleja el fallo (mismo criterio que `bus/redis`).
+- `Publish`: tema por superficie, `MessageGroupId` = `Registry.OrderingKey`, `MessageDeduplicationId` = `EventoID`, atributos `tipo` y `version` para la política de filtro de SNS. Un sobre que no se puede publicar nunca (tipo o versión no registrado, sensibilidad desconocida, `EventoID` o clave de orden que SNS FIFO rechaza —vacíos, de más de 128 caracteres, con espacios o fuera de ASCII imprimible—, o mayor que `MaxSobreBytes` contando también los atributos del mensaje) va a la cuarentena del productor, deja un log de error con metadatos (nunca el payload) y devuelve `nil`. Devolver error haría que `outbox.Relay` lo reintente para siempre y bloquee la outbox del módulo, porque su barrido se detiene en el primer error. Es una pérdida visible solo por el log y `Cuarentena()` (D6 del plan de E0-T13).
+- Los logs nunca llevan payload ni el texto de un error del módulo (solo su tipo). `ReceiveMessage` registra un error al cambiar de estado y un aviso al recuperarse. La cuarentena en memoria tiene tope de 1,000 por módulo.
+- `bus/aws/aws_test.go`: pruebas sin red con dobles de SNS y SQS. `bus/aws/aws_integration_test.go` (etiqueta `aws`): `bustest.Ejecutar` completo, cinco intentos y DLQ real, filtro por tipo en SNS, venenoso del lado del consumidor y un mensaje sano detrás de uno que falla, contra moto.
+- `.github/pull_request_template.md`: la invariante «ningún SDK de AWS (DEC-062)» queda obsoleta por ADR 37; ahora dice que los adaptadores y el SDK viven solo en subpaquetes de `bus`.
+
+**Lo que la infraestructura debe entregar (E0-T12 y E0-T18):**
+- Dos temas SNS FIFO (amplio y restringido) y, por consumidor, una cola SQS FIFO con su DLQ FIFO suscrita con **entrega de mensaje crudo** (`RawMessageDelivery`) y política de filtro por el atributo `tipo`. Sin entrega cruda el cuerpo no es un Sobre y todo va a cuarentena.
+- Cada DLQ FIFO con el mismo cifrado (KMS) y la misma política de acceso que su cola (ADR 29 §4): el consumidor manda a la DLQ de su superficie también los sobres que llegan con la superficie equivocada.
+- Política de la cola que permita a SNS escribir en ella. Redrive de la cola con `maxReceiveCount` mayor o igual a `MaxIntentos` como red de seguridad.
+- Permisos por servicio: `sns:Publish` en los dos temas; `sqs:ReceiveMessage`, `sqs:DeleteMessage` y `sqs:SendMessage` (solo a su DLQ) en su cola; nada de crear ni listar.
+- Si algún sobre puede pasar de 256 KiB, subir `MaximumMessageSize` del tema (hasta 1 MiB) y `Config.MaxSobreBytes` a la vez.
+
+**Límites conocidos:**
+- Probado contra moto (Apache 2.0), no contra SNS y SQS reales: la definición de terminado de E0-T13 exige repetirlo en `argos-dev` (E0-T11 y E0-T12). Un emulador no aplica políticas de acceso ni cifrado. Se descartó LocalStack: exige suscripción para uso comercial desde 2026-03-23 y su versión 3.8 invierte mensajes de un mismo grupo en el fan-out de SNS FIFO (3 de 12 corridas del contrato de orden).
+- `BUS_AWS_REAL=1` usa la cadena de credenciales y la región de AWS del entorno (`AWS_REGION`, `mx-central-1` por defecto), sin endpoint fijo, y las pruebas borran los temas y colas que crean. Falta confirmar en `argos-dev` qué credenciales y permisos de creación usará ese usuario de pruebas.
+- `TestDosReplicasNoCorrenElMismoGrupoALaVez` solo corre con `BUS_AWS_REAL=1`: moto no aplica la exclusión por grupo de SQS FIFO cuando los consumidores ya esperan en long polling (con el SDK crudo, sin el adaptador, ejecutó 2 del mismo grupo a la vez en 5 de 5 corridas).
+- Un productor con clave de orden de texto libre quedaría descartado si tiene espacios o acentos. Revisé `pf-svc-catalogos` (`parametros/umbral.go:147` usa el nombre del parámetro): sus dos valores hoy, `frescura_posicion` y `alerta_sin_senal`, son válidos. Falta la misma revisión en los demás productores antes de conectarlos.
+- Un solo ciclo de recepción por consumidor (los mensajes de un lote se entregan uno tras otro). Marcado con `shortcut:` en el código.
+- Las pruebas con etiqueta `aws` no corren en CI, igual que las de `nats` y `redis`.
+- El cuerpo es el JSON del Sobre con el `Payload` en base64: un tope de 256 KiB son unos 190 KiB de payload.
+
+## 2026-12-16 12:50 — bus: difusión sobre Redis (`bus/redis`) y emisor de latido en `bus` (E0-T13)
+
+**Resumen:** nuevo adaptador `bus/redis` del puerto `bus.Broadcaster` sobre Redis pub/sub (ElastiCache/Valkey en AWS, ADR 37 §5), con el mismo contrato que `bus/nats/broadcast.go`: fan-out efímero a todas las réplicas, canal `ai27.broadcast.<tipo>`. Como el emisor de latido tampoco dependía de NATS (solo de `bus.Broadcaster`), se mueve de `bus/nats` a `bus` junto con `TipoHeartbeat` e `IntervaloHeartbeatPorDefecto`, igual que se hizo con el reemisor.
+
+**Compatibilidad:** incompatible para quien use `nats.NuevoEmisorHeartbeat`, `nats.TipoHeartbeat` o `nats.IntervaloHeartbeatPorDefecto`. El único llamador es `pf-svc-core` (`cmd/core/main.go:221`): al subir su pin cambia `busnats.NuevoEmisorHeartbeat(...)` por `bus.NuevoEmisorHeartbeat(...)` con los mismos argumentos. Sin alias en `bus/nats`. `go.mod` no cambia (`go-redis` ya era dependencia directa).
+
+**Cambios:**
+- `bus/redis/difusion.go`: `Nueva(goredis.UniversalClient)`, `Broadcast` (PUBLISH) y `SubscribeBroadcast` (PSUBSCRIBE `ai27.broadcast.*`, espera la confirmación de la suscripción antes de leer, se desuscribe al cancelar). `Ready` hace PING. El cliente lo abre y cierra quien lo creó.
+- `bus/redis/difusion_test.go` (etiqueta `redis`, contra Redis real): `bustest.EjecutarBroadcaster`; el sobre llega con todos sus campos, incluido `TraceContext`; al cancelar no queda la suscripción colgada (`PUBSUB NUMPAT` vuelve a 0); el latido llega por Redis.
+- `bus/heartbeat.go`: movido desde `bus/nats/heartbeat.go` sin cambio de comportamiento.
+- `bus/heartbeat_test.go`: pruebas sin broker con `bus/memory` (latidos con tipo y sensibilidad correctos; `Run` devuelve nil al cancelar). Reemplaza a `bus/nats/heartbeat_test.go`.
+
+**Ajustes por la revisión semántica (PR #58):**
+- `Run` ya no termina si Redis no responde al arrancar o la suscripción se cae: reintenta cada 1 s y devuelve siempre `nil` al cancelar. Antes devolvía error y el `RunGroup` habría apagado a los demás workers; `bus/nats` no falla en ese caso. `Ready` sigue reportando el fallo.
+- El envío al handler espera como máximo 1 s a que haya lugar en el buffer y luego descarta; por defecto go-redis bloquea su lector hasta 60 s. El comentario del código ya dice lo que hace.
+- Pruebas nuevas (etiqueta `redis`): un mensaje ilegible y un handler que falla no detienen el consumo; arranque con Redis caído y recuperación al aparecer (con un proxy TCP). En `bus`: un fallo de `Broadcast` no detiene el emisor de latido y se fijan `TipoHeartbeat`, el intervalo por defecto y el nombre del worker.
+
+**Límites conocidos:** lo publicado durante un corte de Redis se pierde (por diseño, ADR 26: la frescura la dan los latidos y la convergencia el snapshot). Si el handler se queda atrás y se llena el buffer de 128, se descartan mensajes tras 1 s. Con ElastiCache en modo clúster el PUBLISH clásico se propaga a todos los nodos; no se probó contra ElastiCache.
+
+## 2026-12-16 09:35 — bus: `NuevoReemisor` pasa a `bus` y recibe la interfaz `Subscriber` (E0-T13)
+
+**Resumen:** el reemisor de difusión (consumidor durable que reemite por el `Broadcaster`) no usa nada propio de NATS: solo llama a `Subscribe`. Se mueve de `bus/nats` a `bus` y acepta cualquier `bus.Subscriber`, de modo que sirva igual con NATS, con el adaptador de AWS de E0-T13 y con el bus en memoria.
+
+**Compatibilidad:** incompatible para quien llame `nats.NuevoReemisor`. El único llamador es `pf-svc-core` (`cmd/core/main.go`): al subir su pin cambia `busnats.NuevoReemisor(bc.durable, ...)` por `bus.NuevoReemisor(bc.durable, ...)`; los argumentos no cambian. No se deja alias en `bus/nats` (se migra al llamador y se borra la API vieja).
+
+**Cambios:**
+- `bus/reemisor.go`: `NuevoReemisor(durable Subscriber, difusor Broadcaster, ...)`, movido desde `bus/nats/reemisor.go` sin cambio de comportamiento.
+- `bus/reemisor_test.go`: prueba sin broker con `bus/memory`: lo publicado sale por la difusión con todos sus campos intactos (incluidos `Version`, `Sensibilidad`, `OcurridoEn` y `TraceContext`) y un tipo fuera del filtro no se difunde.
+- `bus/nats/reemisor_test.go`: usa `bus.NuevoReemisor`; sigue corriendo contra NATS real con la etiqueta `nats`.
+
 ## 2026-12-04 10:55 — migrate: un módulo se aplica en una transacción bajo advisory lock (DT-37)
 
 **Resumen:** `migrate.Aplicar` ya no ejecuta cada `.sql` en su propia transacción. Abre una transacción por módulo, toma `pg_advisory_xact_lock` y aplica en ella todos los archivos de todos los esquemas (las dos fases de ADR 33 no cambian). Si un archivo falla, el módulo entero hace rollback. Con eso, el `REVOKE ALL ON ALL TABLES` de cada `0002_grants.sql` ya no se ve ni se persiste sin los grants de los archivos posteriores, y dos corridas simultáneas se serializan en vez de fallar con `tuple concurrently updated`.
