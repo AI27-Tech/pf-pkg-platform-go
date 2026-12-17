@@ -25,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -83,6 +84,8 @@ func Abrir(ctx context.Context, reg bus.Registry, getenv func(string) string) (P
 	case driverAWS:
 		return abrirAWS(ctx, reg, getenv)
 	case driverMemoria:
+		// En producción el outbox marcaría como publicado lo que nunca sale del proceso.
+		slog.Warn("BUS_DRIVER=memory: el bus no cruza procesos; solo para desarrollo y pruebas")
 		b := memory.Nuevo(reg, memory.Opciones{})
 		return Puertos{Publisher: b, Subscriber: b, Broadcaster: b}, func() {}, nil
 	default:
@@ -126,7 +129,8 @@ func abrirAWS(ctx context.Context, reg bus.Registry, getenv func(string) string)
 	}
 	opts, err := goredis.ParseURL(redisURL)
 	if err != nil {
-		return Puertos{}, func() {}, fmt.Errorf("%s inválida: %w", EnvRedisURL, err)
+		// Sin el error de ParseURL: repite la URL completa, con su clave.
+		return Puertos{}, func() {}, fmt.Errorf("%s inválida: se espera redis://[usuario:clave@]host:puerto/db o rediss://...", EnvRedisURL)
 	}
 	rdb := goredis.NewClient(opts)
 	if err := rdb.Ping(ctx).Err(); err != nil {

@@ -1,7 +1,9 @@
 package driver
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -127,5 +129,36 @@ func TestMemoryEntregaLosTresPuertos(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Errorf("%s: no llegó el sobre", nombre)
 		}
+	}
+}
+
+func TestRedisInvalidaNoFiltraLaClave(t *testing.T) {
+	env := map[string]string{
+		EnvDriver: "aws", EnvAWSTemaAmplia: "a", EnvAWSTemaRestringida: "r",
+		EnvAWSColas: `{"x":{"url":"u","dlq_url":"d"}}`, EnvRedisURL: "redis://usr:S3CRETO@host:abc/0",
+	}
+	_, _, err := Abrir(context.Background(), registro(), entorno(env))
+	if err == nil {
+		t.Fatal("debió fallar con una URL de Redis mal formada")
+	}
+	if strings.Contains(err.Error(), "S3CRETO") || strings.Contains(err.Error(), "host:abc") {
+		t.Errorf("el error repite la URL con su clave: %v", err)
+	}
+	if !strings.Contains(err.Error(), "REDIS_URL inválida") {
+		t.Errorf("err = %v, se esperaba que nombrara REDIS_URL", err)
+	}
+}
+
+func TestMemoryAvisaQueNoCruzaProcesos(t *testing.T) {
+	var buf bytes.Buffer
+	anterior := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(anterior)
+
+	if _, _, err := Abrir(context.Background(), registro(), entorno(map[string]string{EnvDriver: "memory"})); err != nil {
+		t.Fatal(err)
+	}
+	if l := buf.String(); !strings.Contains(l, "level=WARN") || !strings.Contains(l, "no cruza procesos") {
+		t.Errorf("sin aviso de que memory no cruza procesos: %q", l)
 	}
 }

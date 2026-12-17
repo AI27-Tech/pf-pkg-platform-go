@@ -49,7 +49,8 @@ var _ bus.Broadcaster = (*Conexion)(nil)
 func Conectar(url string, opciones ...nats.Option) (*Conexion, error) {
 	nc, err := nats.Connect(url, opciones...)
 	if err != nil {
-		return nil, fmt.Errorf("conectando a NATS en %q: %w", url, err)
+		// Sin la URL: puede traer usuario y clave y el error acaba en logs.
+		return nil, fmt.Errorf("conectando a NATS: %w", err)
 	}
 	return &Conexion{nc: nc}, nil
 }

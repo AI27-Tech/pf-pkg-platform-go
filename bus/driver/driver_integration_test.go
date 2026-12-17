@@ -73,7 +73,7 @@ func TestAWSDeExtremoAExtremo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Abrir: %v", err)
 	}
-	defer cerrar()
+	defer cerrar() // idempotente: el cierre explícito de abajo comprueba que cerró
 
 	durable := make(chan string, 1)
 	wd, err := p.Subscriber.Subscribe("mod-a", bus.SensibilidadAmplia, nil, func(_ context.Context, s bus.Sobre) error {
@@ -113,6 +113,12 @@ func TestAWSDeExtremoAExtremo(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("la difusión no llegó por Redis")
+	}
+
+	cancel()
+	cerrar()
+	if err := p.Broadcaster.Broadcast(ctx, bus.Sobre{EventoID: "rev2", Tipo: "sesion.revocada", Version: 1}); err == nil {
+		t.Error("tras cerrar, la difusión debió fallar: el cierre no cerró el cliente de Redis")
 	}
 }
 
