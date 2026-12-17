@@ -24,7 +24,7 @@
 **Límites conocidos:**
 - Probado contra moto (Apache 2.0), no contra SNS y SQS reales: la definición de terminado de E0-T13 exige repetirlo en `argos-dev` (E0-T11 y E0-T12). Un emulador no aplica políticas de acceso ni cifrado. Se descartó LocalStack: exige suscripción para uso comercial desde 2026-03-23 y su versión 3.8 invierte mensajes de un mismo grupo en el fan-out de SNS FIFO (3 de 12 corridas del contrato de orden).
 - `TestDosReplicasNoCorrenElMismoGrupoALaVez` solo corre con `BUS_AWS_REAL=1`: moto no aplica la exclusión por grupo de SQS FIFO cuando los consumidores ya esperan en long polling (con el SDK crudo, sin el adaptador, ejecutó 2 del mismo grupo a la vez en 5 de 5 corridas).
-- Productores con claves de orden de texto libre (por ejemplo `parametros/umbral.go:147` de `pf-svc-catalogos` usa el nombre del parámetro) quedarían descartados en el productor si tienen espacios o acentos; hay que normalizarlas o acotarlas antes de conectar ese servicio.
+- Un productor con clave de orden de texto libre quedaría descartado si tiene espacios o acentos. Revisé `pf-svc-catalogos` (`parametros/umbral.go:147` usa el nombre del parámetro): sus dos valores hoy, `frescura_posicion` y `alerta_sin_senal`, son válidos. Falta la misma revisión en los demás productores antes de conectarlos.
 - Un solo ciclo de recepción por consumidor (los mensajes de un lote se entregan uno tras otro). Marcado con `shortcut:` en el código.
 - Las pruebas con etiqueta `aws` no corren en CI, igual que las de `nats` y `redis`.
 - El cuerpo es el JSON del Sobre con el `Payload` en base64: un tope de 256 KiB son unos 190 KiB de payload.
