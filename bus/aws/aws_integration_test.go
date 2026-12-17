@@ -48,13 +48,29 @@ func endpoint() string {
 	return "http://127.0.0.1:4566"
 }
 
+// contraAWSReal indica que la batería corre contra SNS y SQS de AWS y no contra un emulador.
+func contraAWSReal() bool { return os.Getenv("BUS_AWS_REAL") == "1" }
+
+// clientes abre los clientes. Contra un emulador usa credenciales de mentira y el
+// endpoint de AWS_ENDPOINT_URL; con BUS_AWS_REAL=1 usa la cadena de credenciales y
+// la región del entorno, sin endpoint fijo.
 func clientes(t *testing.T) (*sns.Client, *sqs.Client) {
 	t.Helper()
-	cfg, err := config.LoadDefaultConfig(context.Background(),
-		config.WithRegion("mx-central-1"),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
-		config.WithBaseEndpoint(endpoint()),
-	)
+	var opts []func(*config.LoadOptions) error
+	if real() {
+		region := os.Getenv("AWS_REGION")
+		if region == "" {
+			region = "mx-central-1"
+		}
+		opts = append(opts, config.WithRegion(region))
+	} else {
+		opts = append(opts,
+			config.WithRegion("mx-central-1"),
+			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
+			config.WithBaseEndpoint(endpoint()),
+		)
+	}
+	cfg, err := config.LoadDefaultConfig(context.Background(), opts...)
 	if err != nil {
 		t.Fatalf("config de AWS: %v", err)
 	}
@@ -85,6 +101,11 @@ func montar(t *testing.T, sc *sns.Client, qc *sqs.Client, consumidores []consumi
 			t.Fatalf("crear tema %s: %v", sens, err)
 		}
 		temas[sens] = awssdk.ToString(out.TopicArn)
+		arn := temas[sens]
+		// Borrar un tema borra también sus suscripciones.
+		t.Cleanup(func() {
+			_, _ = sc.DeleteTopic(context.Background(), &sns.DeleteTopicInput{TopicArn: awssdk.String(arn)})
+		})
 	}
 
 	cfg := Config{
@@ -102,7 +123,11 @@ func montar(t *testing.T, sc *sns.Client, qc *sqs.Client, consumidores []consumi
 		if err != nil {
 			t.Fatalf("crear DLQ de %s: %v", c.nombre, err)
 		}
-		dlqARN := arnDeCola(t, qc, awssdk.ToString(dlq.QueueUrl))
+		dlqURL := awssdk.ToString(dlq.QueueUrl)
+		t.Cleanup(func() {
+			_, _ = qc.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: awssdk.String(dlqURL)})
+		})
+		dlqARN := arnDeCola(t, qc, dlqURL)
 		redrive, _ := json.Marshal(map[string]any{"deadLetterTargetArn": dlqARN, "maxReceiveCount": 5})
 		q, err := qc.CreateQueue(ctx, &sqs.CreateQueueInput{
 			QueueName: awssdk.String(fmt.Sprintf("q-%s-%s.fifo", c.nombre, sufijo)),
@@ -116,6 +141,9 @@ func montar(t *testing.T, sc *sns.Client, qc *sqs.Client, consumidores []consumi
 			t.Fatalf("crear cola de %s: %v", c.nombre, err)
 		}
 		qURL := awssdk.ToString(q.QueueUrl)
+		t.Cleanup(func() {
+			_, _ = qc.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: awssdk.String(qURL)})
+		})
 		if _, err := sc.Subscribe(ctx, &sns.SubscribeInput{
 			TopicArn:   awssdk.String(temas[c.superficie]),
 			Protocol:   awssdk.String("sqs"),
@@ -347,7 +375,7 @@ func TestUnMensajeSanoNoPagaLosFallosDeSuVecino(t *testing.T) {
 // adaptador aporta a esta garantía (un mensaje por recepción y un plazo del handler
 // menor que la visibilidad) está cubierto en aws_test.go.
 func TestDosReplicasNoCorrenElMismoGrupoALaVez(t *testing.T) {
-	if os.Getenv("BUS_AWS_REAL") != "1" {
+	if !real() {
 		t.Skip("el emulador no aplica la exclusión por grupo de SQS FIFO; correr contra AWS real con BUS_AWS_REAL=1")
 	}
 	sc, qc := clientes(t)

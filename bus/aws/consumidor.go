@@ -48,7 +48,11 @@ type consumidor struct {
 
 	// porBorrar guarda los MessageId que ya están en la DLQ pero no se pudieron
 	// borrar de la cola. Si reaparecen, solo se reintenta el borrado: el handler
-	// no debe correr sobre un sobre que ya está en cuarentena.
+	// no debe correr sobre un sobre que ya está en cuarentena. Vive en memoria, así
+	// que la garantía dura mientras el proceso siga vivo: si se reinicia entre el
+	// envío a la DLQ y el borrado, el handler vuelve a correr (es idempotente por
+	// EventoID, ADR 34) y, pasada la ventana de deduplicación de 5 min, la DLQ puede
+	// recibir un duplicado (el redrive la tolera, ADR 29 §4).
 	porBorrar map[string]bool
 }
 
