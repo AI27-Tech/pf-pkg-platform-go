@@ -191,3 +191,28 @@ func TestSinDifusionDejaElBroadcasterEnNil(t *testing.T) {
 		t.Error("con SinDifusion el Broadcaster debe quedar en nil")
 	}
 }
+
+// Con SinDifusion, aws ignora REDIS_URL aunque venga: ni la valida ni la abre. Una
+// URL inválida no da error ni se repite en ningún mensaje, y una válida pero
+// inaccesible no hace fallar el arranque (no hay PING).
+func TestSinDifusionIgnoraRedisURLPresente(t *testing.T) {
+	for nombre, url := range map[string]string{
+		"inválida con clave":   "redis://usr:S3CRETO@host:abc/0",
+		"válida e inaccesible": "redis://127.0.0.1:1/0",
+	} {
+		t.Run(nombre, func(t *testing.T) {
+			env := map[string]string{
+				EnvDriver: "aws", EnvAWSTemaAmplia: "arn:amplia", EnvAWSTemaRestringida: "arn:restringida",
+				EnvAWSColas: `{"procesamiento":{"url":"u","dlq_url":"d"}}`, EnvRedisURL: url,
+			}
+			p, cerrar, err := Abrir(context.Background(), registro(), entorno(env), SinDifusion())
+			if err != nil {
+				t.Fatalf("SinDifusion no debe tocar Redis: %v", err)
+			}
+			defer cerrar()
+			if p.Broadcaster != nil || p.Publisher == nil || p.Subscriber == nil {
+				t.Errorf("puertos = %+v", p)
+			}
+		})
+	}
+}
