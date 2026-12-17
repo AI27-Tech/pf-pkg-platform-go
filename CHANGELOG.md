@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## 2026-12-16 15:30 — bus: adaptador de SNS FIFO + SQS FIFO (`bus/aws`) (E0-T13)
+
+**Resumen:** nuevo adaptador `bus/aws` de `bus.Publisher` y `bus.Subscriber` sobre SNS FIFO y SQS FIFO (ADR 37 §5, ADR 29), la contraparte en AWS de `bus/nats`. Con `bus/redis` (difusión) completa lo que E0-T13 pide para correr el bus en AWS. No lo usa ningún servicio todavía: el cableado en `core`, `mensajeria` y `realtime` es el paso siguiente.
+
+**Compatibilidad:** compatible hacia atrás (paquete nuevo). `go.mod` suma `aws-sdk-go-v2` (`sns`, `sqs`, y `config` y `credentials` solo para las pruebas con etiqueta `aws`). Un servicio compila únicamente lo que importa.
+
+**Cambios:**
+- `bus/aws/aws.go`: `Nuevo(sns, sqs, registry, Config)`, `Publish`, `Subscribe`, `Cuarentena`. `Config` recibe los ARN de los dos temas, la cola y la DLQ de cada consumidor, `MaxIntentos` (5), `Visibilidad` (30 s), `EsperaLarga` (20 s), `MaxSobreBytes` (256 KiB) y un `slog.Logger`. El adaptador no crea temas ni colas: los crea la infraestructura como código.
+- `bus/aws/consumidor.go`: el consumidor durable. Recibe por long polling, entrega en orden dentro del lote y salta el resto de un grupo si uno falla. Acusa (`DeleteMessage`) solo tras el commit del handler. Al fallar la entrega número `MaxIntentos` (cuenta con `ApproximateReceiveCount`), envía el mensaje a la DLQ y después lo borra. Un cuerpo ilegible, un tipo o versión no registrado o una superficie distinta van a la DLQ sin llamar al handler.
+- `Run` no termina si SQS falla: reintenta cada 1 s y `Ready` refleja el fallo (mismo criterio que `bus/redis`).
+- `Publish`: tema por superficie, `MessageGroupId` = `Registry.OrderingKey`, `MessageDeduplicationId` = `EventoID`, atributos `tipo` y `version` para la política de filtro de SNS. Un sobre que no se puede publicar nunca (tipo o versión no registrado, sin `EventoID` o clave de orden, o mayor que `MaxSobreBytes`) va a la cuarentena del productor, deja un log de error con metadatos (nunca el payload) y devuelve `nil`. Devolver error haría que `outbox.Relay` lo reintente para siempre y bloquee la outbox del módulo, porque su barrido se detiene en el primer error. Es una pérdida visible solo por el log y `Cuarentena()` (D6 del plan de E0-T13).
+- `bus/aws/aws_test.go`: pruebas sin red con dobles de SNS y SQS. `bus/aws/aws_integration_test.go` (etiqueta `aws`): `bustest.Ejecutar` completo, cinco intentos y DLQ real, filtro por tipo en SNS y venenoso del lado del consumidor, contra LocalStack 3.8.
+- `.github/pull_request_template.md`: la invariante «ningún SDK de AWS (DEC-062)» queda obsoleta por ADR 37; ahora dice que los adaptadores y el SDK viven solo en subpaquetes de `bus`.
+
+**Lo que la infraestructura debe entregar (E0-T12 y E0-T18):**
+- Dos temas SNS FIFO (amplio y restringido) y, por consumidor, una cola SQS FIFO con su DLQ FIFO suscrita con **entrega de mensaje crudo** (`RawMessageDelivery`) y política de filtro por el atributo `tipo`. Sin entrega cruda el cuerpo no es un Sobre y todo va a cuarentena.
+- Política de la cola que permita a SNS escribir en ella. Redrive de la cola con `maxReceiveCount` mayor o igual a `MaxIntentos` como red de seguridad.
+- Permisos por servicio: `sns:Publish` en los dos temas; `sqs:ReceiveMessage`, `sqs:DeleteMessage` y `sqs:SendMessage` (solo a su DLQ) en su cola; nada de crear ni listar.
+- Si algún sobre puede pasar de 256 KiB, subir `MaximumMessageSize` del tema (hasta 1 MiB) y `Config.MaxSobreBytes` a la vez.
+
+**Límites conocidos:**
+- Probado contra LocalStack 3.8 (anterior a la licencia de pago de 2026-03-23), no contra SNS y SQS reales: la definición de terminado de E0-T13 exige repetirlo en `argos-dev` (E0-T11 y E0-T12). LocalStack no aplica políticas de acceso ni de cifrado.
+- Un solo ciclo de recepción por consumidor (los mensajes de un lote se entregan uno tras otro). Marcado con `shortcut:` en el código.
+- Las pruebas con etiqueta `aws` no corren en CI, igual que las de `nats` y `redis`.
+- El cuerpo es el JSON del Sobre con el `Payload` en base64: un tope de 256 KiB son unos 190 KiB de payload.
+
 ## 2026-12-16 12:50 — bus: difusión sobre Redis (`bus/redis`) y emisor de latido en `bus` (E0-T13)
 
 **Resumen:** nuevo adaptador `bus/redis` del puerto `bus.Broadcaster` sobre Redis pub/sub (ElastiCache/Valkey en AWS, ADR 37 §5), con el mismo contrato que `bus/nats/broadcast.go`: fan-out efímero a todas las réplicas, canal `ai27.broadcast.<tipo>`. Como el emisor de latido tampoco dependía de NATS (solo de `bus.Broadcaster`), se mueve de `bus/nats` a `bus` junto con `TipoHeartbeat` e `IntervaloHeartbeatPorDefecto`, igual que se hizo con el reemisor.
