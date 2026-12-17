@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2026-12-18 10:20 — bus/driver: `SinDifusion` para el servicio que no difunde (E0-T13)
+
+**Resumen:** `driver.Abrir` acepta una opción, `SinDifusion()`, para el servicio que solo usa el bus durable (publicar su outbox y consumir) y nunca difunde a las réplicas, como `tracking`. Con ella, `Puertos.Broadcaster` queda en `nil` con cualquier driver y con `aws` no se pide ni se abre Redis: `REDIS_URL` deja de ser obligatoria. Sin la opción, nada cambia.
+
+**Compatibilidad:** compatible hacia atrás (parámetro variádico nuevo). `leerAWS` (no exportada) recibe si exige Redis.
+
+**Cambios:**
+- `bus/driver/driver.go`: tipo `Opcion` y `SinDifusion()`; `Abrir(ctx, reg, getenv, opts ...Opcion)`.
+- `bus/driver/driver_test.go`: sin difusión no pide `REDIS_URL` (con difusión sí) y deja el `Broadcaster` en nil.
+- `bus/driver/driver_integration_test.go`: la infraestructura de moto pasa a un auxiliar; prueba nueva: `aws` sin Redis publica por SNS y recibe por SQS.
+
+
 ## 2026-12-17 17:10 — bus: `bus/driver` elige el adaptador del bus al arrancar (E0-T13)
 
 **Resumen:** nuevo paquete `bus/driver` con `Abrir(ctx, registry, getenv)`. Lee `BUS_DRIVER` y devuelve los tres puertos del bus (`Publisher`, `Subscriber`, `Broadcaster`) y un cierre. Lo usarán `core`, `mensajeria` y `realtime` (paso 5 de E0-T13) en lugar de repetir cada uno la lectura de variables y la construcción de los clientes de AWS.
