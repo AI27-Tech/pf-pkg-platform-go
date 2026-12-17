@@ -34,7 +34,7 @@ aquí. Rellena lo que aplique y borra el resto.
 
 - [ ] No afecta ninguna invariante documentada.
 - [ ] **Sin dominio** — ningún nombre de evento, tema, cola, esquema ni rol de negocio en el código; el registro y los nombres se inyectan.
-- [ ] **Puertos agnósticos** — `bus`/`worker`/`inbox` siguen sin conocer el transporte; ningún adaptador de broker concreto ni SDK de AWS (DEC-062).
+- [ ] **Puertos agnósticos** — `bus`/`worker`/`inbox` siguen sin conocer el transporte; los adaptadores de broker (NATS, Redis, SNS/SQS) y el SDK de AWS viven solo en subpaquetes de `bus` (`bus/nats`, `bus/redis`, `bus/aws`), nunca en los puertos (ADR 37 reemplazó a DEC-062).
 - [ ] **`auth`** — el verificador no conoce al proveedor (URL del JWKS y emisor se inyectan); se conserva el fallo cerrado y el refresco proactivo (DEC-056).
 - [ ] **arch-test** — si cambia `reglas.yaml` o el grafo, se actualizan sus pruebas (incluidos los casos negativos).
 
