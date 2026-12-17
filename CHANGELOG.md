@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2026-12-18 12:10 — bus/nats: `Conectar` ya no repite la URL con su clave en el error (E0-T13)
+
+**Resumen:** con una `NATS_URL` mal formada (espacio, `%zz`, puerto no numérico), el error de `nats.Connect` traía la URL completa, con usuario y clave, dentro del mensaje de `url.Parse`, y los servicios lo escriben en el log de arranque. El arreglo anterior de v0.1.15 solo quitó la URL que el propio `Conectar` agregaba. Ahora `Conectar` reemplaza por `<url>` cada URL de la lista (separadas por coma) que aparezca en el texto del error.
+
+**Compatibilidad:** compatible. El error de `Conectar` conserva su texto salvo la URL, pero ya no envuelve el error original (`errors.Is` y `errors.As` contra los errores de `nats.go` dejan de funcionar; ningún servicio lo usa).
+
+**Cambios:**
+- `bus/nats/broadcast.go`: `sinURL` y su uso en `Conectar`.
+- `bus/nats/conectar_test.go`: tres URL mal formadas, una lista y un broker caído, todas con clave; ninguna debe aparecer en el error. La mutación que devuelve `err.Error()` sin filtrar hace fallar tres casos.
+
+**Hallazgo de la revisión del PR #69 de `pf-svc-procesamiento`** (`.scratch/semantic-review/procesamiento-69.md`). `core`, `mensajeria`, `realtime` y `tracking` heredan el arreglo al subir el pin.
+
+
 ## 2026-12-18 10:20 — bus/driver: `SinDifusion` para el servicio que no difunde (E0-T13)
 
 **Resumen:** `driver.Abrir` acepta una opción, `SinDifusion()`, para el servicio que solo usa el bus durable (publicar su outbox y consumir) y nunca difunde a las réplicas, como `tracking`. Con ella, `Puertos.Broadcaster` queda en `nil` con cualquier driver y con `aws` no se pide ni se abre Redis: `REDIS_URL` deja de ser obligatoria. Sin la opción, nada cambia.

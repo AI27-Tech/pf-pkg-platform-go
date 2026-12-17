@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/nats-io/nats.go"
 
@@ -49,10 +50,22 @@ var _ bus.Broadcaster = (*Conexion)(nil)
 func Conectar(url string, opciones ...nats.Option) (*Conexion, error) {
 	nc, err := nats.Connect(url, opciones...)
 	if err != nil {
-		// Sin la URL: puede traer usuario y clave y el error acaba en logs.
-		return nil, fmt.Errorf("conectando a NATS: %w", err)
+		return nil, fmt.Errorf("conectando a NATS: %s", sinURL(err.Error(), url))
 	}
 	return &Conexion{nc: nc}, nil
+}
+
+// sinURL quita de un mensaje de error cada URL de la lista (separadas por coma, como
+// las acepta nats.Connect). Una URL mal formada vuelve completa, con su usuario y su
+// clave, en el error de url.Parse, y el error acaba en logs. Se pierde el %w del
+// error original a propósito: lo envuelve con el mismo texto.
+func sinURL(msg, urls string) string {
+	for _, u := range append(strings.Split(urls, ","), urls) {
+		if u = strings.TrimSpace(u); u != "" {
+			msg = strings.ReplaceAll(msg, u, "<url>")
+		}
+	}
+	return msg
 }
 
 // Desde envuelve una conexión NATS ya establecida. Útil cuando la raíz gestiona
