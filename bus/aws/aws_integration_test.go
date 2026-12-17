@@ -57,7 +57,7 @@ func contraAWSReal() bool { return os.Getenv("BUS_AWS_REAL") == "1" }
 func clientes(t *testing.T) (*sns.Client, *sqs.Client) {
 	t.Helper()
 	var opts []func(*config.LoadOptions) error
-	if real() {
+	if contraAWSReal() {
 		region := os.Getenv("AWS_REGION")
 		if region == "" {
 			region = "mx-central-1"
@@ -375,7 +375,7 @@ func TestUnMensajeSanoNoPagaLosFallosDeSuVecino(t *testing.T) {
 // adaptador aporta a esta garantía (un mensaje por recepción y un plazo del handler
 // menor que la visibilidad) está cubierto en aws_test.go.
 func TestDosReplicasNoCorrenElMismoGrupoALaVez(t *testing.T) {
-	if !real() {
+	if !contraAWSReal() {
 		t.Skip("el emulador no aplica la exclusión por grupo de SQS FIFO; correr contra AWS real con BUS_AWS_REAL=1")
 	}
 	sc, qc := clientes(t)
