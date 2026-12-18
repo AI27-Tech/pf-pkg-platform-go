@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2026-12-18 12:10 — bus/nats: `Conectar` ya no repite la URL con su clave en el error (E0-T13)
+
+**Resumen:** con una `NATS_URL` mal formada (espacio, `%zz`, puerto no numérico), el error de `nats.Connect` traía la URL completa, con usuario y clave, dentro del mensaje de `url.Parse`, y los servicios lo escriben en el log de arranque. El arreglo anterior de v0.1.15 solo quitó la URL que el propio `Conectar` agregaba. Ahora, de un `*url.Error` se usa solo la causa (`url.Parse` cita la URL con `%q`, así que una clave con comillas, barras, caracteres de control, bytes UTF-8 inválidos o caracteres invisibles ya no coincide con el texto crudo y un simple reemplazo no la quitaba), y como segunda red se reemplaza por `<url>` cada URL de la lista (separadas por coma) que aparezca en el texto.
+
+**Compatibilidad:** compatible. El error de `Conectar` conserva su texto salvo la URL, pero ya no envuelve el error original (`errors.Is` y `errors.As` contra los errores de `nats.go` dejan de funcionar; ningún servicio lo usa).
+
+**Cambios:**
+- `bus/nats/broadcast.go`: `sinURL` y su uso en `Conectar`.
+- `bus/nats/conectar_test.go`: URL mal formadas, una lista y un broker caído, y claves con comillas, barra, carácter de control, invisible y UTF-8 inválido; ninguna parte de la URL debe aparecer en el error. Devolver `err.Error()` sin filtrar hace fallar ocho casos, y la versión que solo reemplazaba texto (la primera de este PR) falla los cinco de las claves con caracteres escapados.
+
+**Hallazgo de la revisión del PR #69 de `pf-svc-procesamiento`** (`.scratch/semantic-review/procesamiento-69.md`). `core`, `mensajeria`, `realtime` y `tracking` heredan el arreglo al subir el pin.
+
+
 ## 2026-12-18 10:20 — bus/driver: `SinDifusion` para el servicio que no difunde (E0-T13)
 
 **Resumen:** `driver.Abrir` acepta una opción, `SinDifusion()`, para el servicio que solo usa el bus durable (publicar su outbox y consumir) y nunca difunde a las réplicas, como `tracking`. Con ella, `Puertos.Broadcaster` queda en `nil` con cualquier driver y con `aws` no se pide ni se abre Redis: `REDIS_URL` deja de ser obligatoria. Sin la opción, nada cambia.
