@@ -80,6 +80,45 @@
 - Las pruebas con etiqueta `aws` no corren en CI, igual que las de `nats` y `redis`.
 - El cuerpo es el JSON del Sobre con el `Payload` en base64: un tope de 256 KiB son unos 190 KiB de payload.
 
+## 2026-12-16 13:30 — auth: caché de tokens verificados y un solo parseo (DEC-179 #2)
+
+**Resumen:** verificar la firma RS256 del JWT es el costo fijo más grande de una petición a `core`: 39 % del CPU de una petición sin trabajo de negocio, medido con pprof en la prueba de carga del panel. Además, `VerifyToken` parseaba cada token dos veces. Ahora el `Verifier` recuerda los tokens que ya pasaron la verificación hasta su `exp`, y verifica con un solo parseo.
+
+**Qué no cambia (seguridad):**
+- **Rotación y fallo cerrado.** Una entrada solo se usa si la **misma clave pública** con que se verificó sigue en el JWKS bajo su `kid`, y si la caché de claves es usable (vigente o dentro de la gracia de 30 s). Rotar una clave, retirarla o reemplazarla conservando el `kid`, y el **fallo cerrado** con el JWKS caído, valen igual que sin caché.
+- **Vencimiento.** Un token **vencido** se vuelve a verificar y se rechaza.
+- **Revocación.** La revocación de sesiones (ADR 26) no se cachea: el `Middleware` la consulta en cada petición, después de `VerifyToken`.
+- **Rechazos.** Los tokens **rechazados no se guardan**: un token alterado o con firma ajena se verifica cada vez.
+- **Datos guardados.** La llave es el SHA-256 del token completo y el token no se guarda. Cada llamador recibe su propia **copia profunda** de `Claims` (`Raw` incluido, con listas y mapas anidados).
+
+**Compatibilidad:**
+- Las firmas públicas no cambian.
+- La caché va activa por omisión con 10 000 entradas (`MaxTokensVerificadosPorOmision`). `ConCacheVerificacion(0)` la apaga y `ConCacheVerificacion(n)` cambia el tope.
+- Al llenarse, borra las entradas vencidas recorriendo el mapa bajo el mutex y, si sigue llena, se vacía. En el peor caso eso vuelve al costo sin caché, no rompe nada.
+- **Cambian los mensajes de error**, que ahora llegan envueltos en «auth: verificar token: …»: `kid` faltante o desconocido, token malformado (antes «auth: parsear token: …») y JWKS caído. `errors.Is` sigue funcionando y ningún llamador compara mensajes.
+
+**Cambios:**
+- `auth/jwt.go`: `VerifyToken` consulta la caché y, si no hay una entrada usable, `verificar` hace un solo `jwt.Parse`, con el `kid` leído en la función de clave. `claveUsable` compara la clave pública y aplica la misma gracia que `getKeys`.
+- `auth/verificados.go` (nuevo): `cacheVerificados` (mapa acotado bajo mutex) y `Claims.clonar` (copia profunda).
+- `auth/verificados_test.go` (nuevo): cubre estos casos.
+  - Reuso desde la caché (contador de aciertos) con copias independientes, también de valores anidados.
+  - Token con firma ajena no aceptado ni guardado.
+  - Vencimiento por `exp`.
+  - Clave retirada del JWKS y clave reemplazada con el mismo `kid`.
+  - Fallo cerrado con el JWKS caído.
+  - Revocación posterior a cachear el token.
+  - Caché apagada, tope y concurrencia (`-race`, cada token con su sesión).
+  
+  Cada propiedad tiene una mutación que la prueba atrapa. `BenchmarkVerifyToken` compara con y sin caché.
+- `auth/jwt_test.go`: `TestVerifyToken_GraciaConJWKSCaido` usa un segundo token, para seguir probando la gracia de `getKeys` y no la caché.
+- `README.md`: descripción de `auth`.
+
+**Medido:**
+- `BenchmarkVerifyToken` en el host (Apple Silicon): 31 µs y 61 asignaciones por verificación sin caché, contra 1.2 µs y 6 asignaciones con caché.
+- En el contenedor de `core` de la prueba de carga (1 vCPU), la verificación costaba ~280 µs por petición (pprof).
+
+**Revisión de seguridad:** Daniel, antes de fusionar (DEC-179 #2). Una revisión previa de `semantic_reviewer` dio NEEDS_CHANGES; esta versión atiende sus siete puntos.
+
 ## 2026-12-16 12:50 — bus: difusión sobre Redis (`bus/redis`) y emisor de latido en `bus` (E0-T13)
 
 **Resumen:** nuevo adaptador `bus/redis` del puerto `bus.Broadcaster` sobre Redis pub/sub (ElastiCache/Valkey en AWS, ADR 37 §5), con el mismo contrato que `bus/nats/broadcast.go`: fan-out efímero a todas las réplicas, canal `ai27.broadcast.<tipo>`. Como el emisor de latido tampoco dependía de NATS (solo de `bus.Broadcaster`), se mueve de `bus/nats` a `bus` junto con `TipoHeartbeat` e `IntervaloHeartbeatPorDefecto`, igual que se hizo con el reemisor.
