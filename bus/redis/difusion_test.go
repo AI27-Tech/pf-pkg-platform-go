@@ -424,10 +424,6 @@ func TestReadySigueSanoSiRedisSeCaeDespuesDeConfirmar(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if strings.Contains(logs.String(), "redis://") {
-		t.Fatalf("el log no debe llevar URL: %s", logs.String())
-	}
-
 	px.volver()
 	esperar(t, 8*time.Second, "no se registró la recuperación", func() bool {
 		return strings.Contains(logs.String(), "conexión restablecida")

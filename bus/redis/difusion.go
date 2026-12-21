@@ -101,6 +101,9 @@ type suscriptor struct {
 	// activa pasa a true cuando Redis confirma la primera suscripción y ya no
 	// vuelve a false: es lo que Ready reporta.
 	activa atomic.Bool
+	// ultimoError es la causa del último fallo antes de la primera confirmación;
+	// Ready la incluye porque el log sale una sola vez por racha y bff no loggea.
+	ultimoError atomic.Pointer[error]
 	// cortado lo usan solo Run y servir (misma goroutine): hay un corte ya
 	// registrado y falta registrar la recuperación.
 	cortado bool
@@ -117,6 +120,9 @@ func (s *suscriptor) Name() string { return "bus-broadcast" }
 // Redis, así que nunca se bloquea con un Redis lento.
 func (s *suscriptor) Ready(context.Context) error {
 	if !s.activa.Load() {
+		if e := s.ultimoError.Load(); e != nil {
+			return fmt.Errorf("difusión Redis: suscripción aún sin confirmar: %w", *e)
+		}
 		return errors.New("difusión Redis: suscripción aún sin confirmar")
 	}
 	return nil
@@ -187,7 +193,13 @@ func (s *suscriptor) servir(ctx context.Context) {
 // corte registra una sola vez por racha el fallo de Redis con su causa. El error
 // de go-redis nombra host y puerto, nunca la URL ni la clave.
 func (s *suscriptor) corte(ctx context.Context, err error) {
-	if s.cortado || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		return
+	}
+	if !s.activa.Load() {
+		s.ultimoError.Store(&err)
+	}
+	if s.cortado {
 		return
 	}
 	s.cortado = true
