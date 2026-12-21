@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2026-12-21 16:15 — bus/redis: una caída de Redis ya no tumba el `/ready` de los servicios (E0-T13)
+
+**Resumen:** `Ready` del suscriptor de la difusión hacía `PING` a Redis en cada sondeo. Los reconstructores de revocación y alcance de `bff`, `operacion`, `mensajeria` y `reportes` delegan en él una vez convergidos, así que con Redis caído `/ready` daba 503 en todas las réplicas y el balanceador las retiraba justo cuando el fallback a identidad (ADR 26 §5) debía atender. Ahora `Ready` falla solo hasta que Redis confirma la primera suscripción y desde entonces reporta sano, aunque Redis se caiga. La degradación la expresa la frescura por latido (15 s sin señal, cada petición consulta a identidad, fail-closed). Además `Ready` ya no toca la red: con un Redis lento (conexión abierta sin respuesta) tardaba hasta el `ReadTimeout` del cliente (5 s medidos en la prueba).
+
+**Compatibilidad:** compatible. Cambia la semántica de `Ready` del suscriptor de `bus/redis`: ya no es "Redis responde ahora" sino "la suscripción se confirmó alguna vez". Un servicio que dependa de eso para retirarse con Redis caído dejaría de hacerlo; no hay ninguno en las ramas `-d` actuales. Por construcción, una réplica sana al arrancar con Redis caído sigue sin estar lista (`core` además aborta en `driver.Abrir`).
+
+**Cambios:**
+- `bus/redis/difusion.go`: `Ready` lee un `atomic.Bool` que `servir` activa al confirmarse la suscripción. Un sondeo `PING` cada 5 s dentro de `servir` registra el corte (una vez por racha, con la causa del error, sin URL) y su recuperación, porque go-redis reconecta y se resuscribe solo pero descarta el error. El sondeo solo registra, no afecta a `Ready`.
+- `bus/redis/ready_test.go`: `Ready` no consulta a Redis (cliente nil, sin Redis).
+- `bus/redis/difusion_test.go` (tag `redis`): Redis sano y luego cortado con un proxy, `Ready` sigue nil, el corte queda en el log, y al volver Redis el worker entrega; Redis que acepta y no responde no bloquea `Ready`. Con el `Ready` anterior (`PING`) las tres pruebas fallan.
+
+**Hallazgo de la revisión del PR #89 de `pf-svc-mensajeria`.** No toca los servicios: no requiere subir el pin para ser correcto, pero el efecto llega a cada servicio al subirlo. El `Ready` de `bus/nats` (`IsConnected`) conserva el comportamiento anterior.
+
 ## 2026-12-18 12:10 — bus/nats: `Conectar` ya no repite la URL con su clave en el error (E0-T13)
 
 **Resumen:** con una `NATS_URL` mal formada (espacio, `%zz`, puerto no numérico), el error de `nats.Connect` traía la URL completa, con usuario y clave, dentro del mensaje de `url.Parse`, y los servicios lo escriben en el log de arranque. El arreglo anterior de v0.1.15 solo quitó la URL que el propio `Conectar` agregaba. Ahora, de un `*url.Error` se usa solo la causa (`url.Parse` cita la URL con `%q`, así que una clave con comillas, barras, caracteres de control, bytes UTF-8 inválidos o caracteres invisibles ya no coincide con el texto crudo y un simple reemplazo no la quitaba), y como segunda red se reemplaza por `<url>` cada URL de la lista (separadas por coma) que aparezca en el texto.

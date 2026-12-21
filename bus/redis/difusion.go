@@ -16,7 +16,10 @@ package redis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"sync/atomic"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -43,6 +46,15 @@ const (
 // worker que devuelve error tumba al RunGroup entero, y Redis caído al arranque
 // no debe apagar los demás workers (bus/nats tampoco falla en ese caso).
 const esperaReintento = time.Second
+
+// intervaloSalud y esperaSalud gobiernan el sondeo que detecta y registra un
+// corte de Redis ya con la suscripción activa. go-redis se reconecta y se vuelve
+// a suscribir solo y NO reporta el corte (descarta el error de Receive), así que
+// sin este sondeo el corte no deja rastro. Solo registra: no afecta a Ready.
+const (
+	intervaloSalud = 5 * time.Second
+	esperaSalud    = 2 * time.Second
+)
 
 func canalBroadcast(tipo string) string { return prefijoBroadcast + tipo }
 
@@ -78,27 +90,42 @@ func (d *Difusion) Broadcast(ctx context.Context, s bus.Sobre) error {
 // patrón ai27.broadcast.* y entrega cada sobre al handler. La raíz lo arranca en
 // su RunGroup; al cancelar el contexto se desuscribe y devuelve nil.
 func (d *Difusion) SubscribeBroadcast(h bus.Handler) (worker.Worker, error) {
-	return &suscriptor{rdb: d.rdb, handler: h}, nil
+	return &suscriptor{rdb: d.rdb, handler: h, salud: intervaloSalud}, nil
 }
 
 type suscriptor struct {
 	rdb     goredis.UniversalClient
 	handler bus.Handler
+	salud   time.Duration // intervalo del sondeo de salud; las pruebas lo acortan
+
+	// activa pasa a true cuando Redis confirma la primera suscripción y ya no
+	// vuelve a false: es lo que Ready reporta.
+	activa atomic.Bool
+	// cortado lo usan solo Run y servir (misma goroutine): hay un corte ya
+	// registrado y falta registrar la recuperación.
+	cortado bool
 }
 
 func (s *suscriptor) Name() string { return "bus-broadcast" }
 
-// Ready reporta sano mientras Redis responda.
-func (s *suscriptor) Ready(ctx context.Context) error {
-	if err := s.rdb.Ping(ctx).Err(); err != nil {
-		return fmt.Errorf("redis no disponible: %w", err)
+// Ready falla hasta que Redis confirma la primera suscripción: una réplica no
+// debe recibir tráfico sin canal de revocación al arrancar (ADR 26 §4). Desde
+// entonces reporta sano aunque Redis se caiga. Un corte posterior no retira a la
+// réplica del balanceador: la degradación la expresa la frescura del canal (sin
+// latido en 15 s cada consumidor consulta a identidad, fail-closed, ADR 26 §5),
+// y retirar la réplica dejaría sin servicio justo al fallback. No consulta a
+// Redis, así que nunca se bloquea con un Redis lento.
+func (s *suscriptor) Ready(context.Context) error {
+	if !s.activa.Load() {
+		return errors.New("difusión Redis: suscripción aún sin confirmar")
 	}
 	return nil
 }
 
 // Run bloquea hasta que ctx se cancele y siempre devuelve nil. Si Redis no
-// responde o la suscripción se cae, reintenta cada esperaReintento; mientras
-// tanto Ready reporta el fallo. Espera la confirmación de la suscripción antes de
+// responde o la suscripción se cae, reintenta cada esperaReintento; antes de la
+// primera suscripción Ready reporta el fallo, después solo se registra el corte
+// y su recuperación. Espera la confirmación de la suscripción antes de
 // leer, de modo que lo publicado después de que se confirma ya se recibe. go-redis
 // se reconecta y se vuelve a suscribir solo; lo publicado durante un corte se
 // pierde por diseño.
@@ -119,16 +146,31 @@ func (s *suscriptor) servir(ctx context.Context) {
 	defer func() { _ = ps.Close() }()
 
 	if _, err := ps.Receive(ctx); err != nil {
+		s.corte(ctx, err)
 		return
 	}
+	s.activa.Store(true)
+	s.recuperado()
 
 	entregas := ps.Channel(goredis.WithChannelSize(tamanoBuffer), goredis.WithChannelSendTimeout(esperaEnvio))
+	sondeo := time.NewTicker(s.salud)
+	defer sondeo.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-sondeo.C:
+			pctx, cancelar := context.WithTimeout(ctx, esperaSalud)
+			err := s.rdb.Ping(pctx).Err()
+			cancelar()
+			if err != nil {
+				s.corte(ctx, err)
+			} else {
+				s.recuperado()
+			}
 		case msg, ok := <-entregas:
 			if !ok {
+				s.corte(ctx, errors.New("canal de suscripción cerrado"))
 				return
 			}
 			var sobre bus.Sobre
@@ -139,5 +181,27 @@ func (s *suscriptor) servir(ctx context.Context) {
 			}
 			_ = s.handler(ctx, sobre)
 		}
+	}
+}
+
+// corte registra una sola vez por racha el fallo de Redis con su causa. El error
+// de go-redis nombra host y puerto, nunca la URL ni la clave.
+func (s *suscriptor) corte(ctx context.Context, err error) {
+	if s.cortado || ctx.Err() != nil {
+		return
+	}
+	s.cortado = true
+	if s.activa.Load() {
+		slog.Warn("difusión Redis: se perdió la conexión; la réplica sigue lista y la frescura del canal decide el fallback a identidad (ADR 26 §5)", "error", err)
+		return
+	}
+	slog.Warn("difusión Redis: sin suscripción; la réplica sigue no lista hasta confirmarla", "error", err)
+}
+
+// recuperado registra el fin de una racha de fallos.
+func (s *suscriptor) recuperado() {
+	if s.cortado {
+		s.cortado = false
+		slog.Info("difusión Redis: conexión restablecida")
 	}
 }
