@@ -225,7 +225,11 @@ func TestVerifyToken_GraciaConJWKSCaido(t *testing.T) {
 	v.cacheExpiry = time.Now().Add(-5 * time.Second)
 	v.mu.Unlock()
 
-	if _, err := v.VerifyToken(context.Background(), tok); err != nil {
+	// Un token que no está en la caché de tokens, para que la verificación pase por
+	// getKeys y ejercite la gracia (con el mismo token la serviría la caché).
+	otro := claimsBase()
+	otro["sesion_id"] = "sesion-2"
+	if _, err := v.VerifyToken(context.Background(), firmarToken(t, key, testKid, otro)); err != nil {
 		t.Fatalf("dentro de la gracia debería aceptar claves obsoletas: %v", err)
 	}
 }
