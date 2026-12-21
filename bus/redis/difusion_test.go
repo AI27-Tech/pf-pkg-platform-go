@@ -11,10 +11,14 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,5 +282,218 @@ func TestArrancaConRedisCaidoYSeRecupera(t *testing.T) {
 		if time.Now().After(limite) {
 			t.Fatal("el worker no se recuperó tras aparecer Redis")
 		}
+	}
+}
+
+// corte es un proxy TCP que se puede cortar y reabrir en la misma dirección, para
+// simular que Redis se cae y vuelve sin tocar el Redis real.
+type corte struct {
+	t       *testing.T
+	destino string
+	addr    string
+	mu      sync.Mutex
+	l       net.Listener
+	conns   []net.Conn
+}
+
+func nuevoCorte(t *testing.T, destino string) *corte {
+	t.Helper()
+	c := &corte{t: t, destino: destino}
+	c.abrir("127.0.0.1:0")
+	t.Cleanup(c.cortar)
+	return c
+}
+
+func (c *corte) abrir(addr string) {
+	c.t.Helper()
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		c.t.Fatalf("escuchar %s: %v", addr, err)
+	}
+	c.mu.Lock()
+	c.l, c.addr = l, l.Addr().String()
+	c.mu.Unlock()
+	go func() {
+		for {
+			cli, err := l.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", c.destino)
+			if err != nil {
+				_ = cli.Close()
+				continue
+			}
+			c.mu.Lock()
+			c.conns = append(c.conns, cli, up)
+			c.mu.Unlock()
+			go func() { _, _ = io.Copy(up, cli); _ = up.Close() }()
+			go func() { _, _ = io.Copy(cli, up); _ = cli.Close() }()
+		}
+	}()
+}
+
+// cortar cierra el listener y todas las conexiones vivas.
+func (c *corte) cortar() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.l != nil {
+		_ = c.l.Close()
+	}
+	for _, k := range c.conns {
+		_ = k.Close()
+	}
+	c.conns = nil
+}
+
+func (c *corte) volver() { c.abrir(c.addr) }
+
+// bufferLog redirige slog.Default a un buffer durante la prueba.
+type bufferLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *bufferLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *bufferLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func capturarLog(t *testing.T) *bufferLog {
+	t.Helper()
+	l := &bufferLog{}
+	previo := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(l, nil)))
+	t.Cleanup(func() { slog.SetDefault(previo) })
+	return l
+}
+
+func esperar(t *testing.T, limite time.Duration, msg string, cond func() bool) {
+	t.Helper()
+	fin := time.Now().Add(limite)
+	for !cond() {
+		if time.Now().After(fin) {
+			t.Fatal(msg)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestReadySigueSanoSiRedisSeCaeDespuesDeConfirmar es el caso de la caída de
+// Redis en producción: antes de Run Ready falla; con la suscripción confirmada
+// pasa; al caerse Redis SIGUE pasando (la réplica no sale del balanceador), el
+// corte queda en el log con su causa, y al volver Redis el worker entrega solo.
+func TestReadySigueSanoSiRedisSeCaeDespuesDeConfirmar(t *testing.T) {
+	logs := capturarLog(t)
+	real := cliente(t)
+	px := nuevoCorte(t, real.Options().Addr)
+	via := goredis.NewClient(&goredis.Options{Addr: px.addr, MaxRetries: -1, DialTimeout: 200 * time.Millisecond})
+	t.Cleanup(func() { _ = via.Close() })
+
+	llegadas := make(chan bus.Sobre, 4)
+	w, _ := Nueva(via).SubscribeBroadcast(func(_ context.Context, s bus.Sobre) error { llegadas <- s; return nil })
+	w.(*suscriptor).salud = 100 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	hecho := make(chan error, 1)
+	go func() { hecho <- w.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-hecho
+	}()
+
+	sinCorrer, _ := Nueva(real).SubscribeBroadcast(func(context.Context, bus.Sobre) error { return nil })
+	if err := sinCorrer.Ready(ctx); err == nil {
+		t.Fatal("una suscripción que nunca corrió debe estar no lista aunque Redis esté sano")
+	}
+	esperar(t, 3*time.Second, "Ready nunca pasó con Redis sano", func() bool { return w.Ready(ctx) == nil })
+
+	px.cortar()
+	esperar(t, 3*time.Second, "el corte no quedó en el log", func() bool {
+		return strings.Contains(logs.String(), "se perdió la conexión")
+	})
+	for i := 0; i < 10; i++ { // ~1 s de corte: varios sondeos fallidos
+		if err := w.Ready(ctx); err != nil {
+			t.Fatalf("Ready falló con Redis caído tras haber estado sano: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	px.volver()
+	esperar(t, 8*time.Second, "no se registró la recuperación", func() bool {
+		return strings.Contains(logs.String(), "conexión restablecida")
+	})
+	limite := time.Now().Add(8 * time.Second)
+	for {
+		if err := Nueva(real).Broadcast(ctx, bus.Sobre{EventoID: "tras-corte", Tipo: "sesion.revocada", Version: 1}); err != nil {
+			t.Fatalf("broadcast: %v", err)
+		}
+		select {
+		case got := <-llegadas:
+			if got.EventoID != "tras-corte" {
+				t.Fatalf("EventoID = %q", got.EventoID)
+			}
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+		if time.Now().After(limite) {
+			t.Fatal("el worker no volvió a entregar tras volver Redis")
+		}
+	}
+}
+
+// TestReadyNoSeBloqueaConRedisLento: un Redis que acepta la conexión y nunca
+// responde deja a Run esperando la confirmación, pero Ready contesta al instante
+// (no consulta a Redis) y reporta no listo.
+func TestReadyNoSeBloqueaConRedisLento(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("escuchar: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	var mu sync.Mutex
+	var abiertas []net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range abiertas {
+			_ = c.Close()
+		}
+	})
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			abiertas = append(abiertas, c) // acepta y calla
+			mu.Unlock()
+		}
+	}()
+	lento := goredis.NewClient(&goredis.Options{Addr: l.Addr().String(), MaxRetries: -1, ReadTimeout: 5 * time.Second})
+	t.Cleanup(func() { _ = lento.Close() })
+	w, _ := Nueva(lento).SubscribeBroadcast(func(context.Context, bus.Sobre) error { return nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	hecho := make(chan error, 1)
+	go func() { hecho <- w.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-hecho
+	}()
+	time.Sleep(200 * time.Millisecond) // Run ya está colgado esperando a Redis
+
+	inicio := time.Now()
+	err = w.Ready(context.Background())
+	if err == nil {
+		t.Fatal("sin suscripción confirmada Ready debe fallar")
+	}
+	if d := time.Since(inicio); d > 100*time.Millisecond {
+		t.Fatalf("Ready tardó %v con Redis lento; no debe esperar a Redis", d)
 	}
 }
