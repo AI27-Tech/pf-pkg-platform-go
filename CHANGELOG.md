@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 2026-12-21 [docs] — README al día con el estado de `-d`
+
+**Resumen:** El README no mencionaba `bus/nats`, `bus/aws`, `bus/redis`, `bus/driver`, `migrate` ni `cmd/ejemplo`, decía que el adaptador del bus no existía y describía la configuración de forma imprecisa.
+
+**Cambios:**
+- Documenta los adaptadores del bus, `BUS_DRIVER` y sus variables, `driver.SinDifusion` y `migrate`.
+- Corrige `config.Load` (solo `HTTP_ADDR` y `SERVICE_NAME` tienen valor por defecto), agrega la categoría `prohibido` y el módulo `procesamiento` (deployable `tracking`).
+- Sustituye el ejemplo de arranque por el de `cmd/ejemplo/api` y describe el CI real.
+- Quita la referencia a ADR 32 como pendiente (reemplazado por ADR 37) y a un `00-indice.md` que no existe.
+
+**Archivos modificados:**
+- `README.md`
+- `CHANGELOG.md`
+
 ## 2026-12-21 16:15 — bus/redis: una caída de Redis ya no tumba el `/ready` de los servicios (E0-T13)
 
 **Resumen:** `Ready` del suscriptor de la difusión hacía `PING` a Redis en cada sondeo. Los reconstructores de **revocación** de `bff`, `operacion` y `mensajeria` delegan en él una vez convergidos (los de alcance, incluido el de `reportes`, se suscriben por la cola durable `Subscriber.Subscribe` y no dependen de Redis), así que con Redis caído `/ready` daba 503 en todas las réplicas y el balanceador las retiraba justo cuando el fallback a identidad (ADR 26 §5) debía atender. Ahora `Ready` falla solo hasta que Redis confirma la primera suscripción y desde entonces reporta sano, aunque Redis se caiga. La degradación la expresa la frescura por latido (15 s sin señal, cada petición consulta a identidad, fail-closed). Además `Ready` ya no toca la red: con un Redis lento (conexión abierta sin respuesta) tardaba hasta el `ReadTimeout` del cliente (5 s medidos en la prueba).
