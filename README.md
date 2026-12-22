@@ -174,6 +174,17 @@ curl http://localhost:8080/health   # → {"status":"ok"}
 curl http://localhost:8080/ready   # → {"status":"ok"} o {"status":"not_ready"}
 ```
 
+### HTTPS hasta la tarea (`HTTPS_ENABLED`, DEC-186)
+
+Con `HTTPS_ENABLED=true`, `server` sirve HTTPS con una llave ECDSA P-256 y un certificado autofirmado de un año, generados al arrancar y solo en memoria; `MinVersion` es TLS 1.2. Está pensado para ir detrás de un ALB que termina TLS con su propio certificado y no valida el del destino. Valores: vacío, ausente o `false` sirven HTTP; `true` sirve HTTPS; cualquier otro valor hace fallar `Start` sin abrir el puerto.
+
+Los health checks que corran contra la tarea deben usar HTTPS sin validar el certificado (p. ej. `curl -fsk https://localhost:8080/ready` en el health check del contenedor de ECS; el del target group del ALB, con protocolo HTTPS). Un `curl http://` contra una tarea con `HTTPS_ENABLED=true` falla.
+
+```bash
+HTTPS_ENABLED=true SERVICE_NAME=operacion go run .
+curl -k https://localhost:8080/health
+```
+
 ## Topología V1
 
 Ver `docs/adr/0017-topologia-de-despliegue-v1.md` y, para la forma multi-repo

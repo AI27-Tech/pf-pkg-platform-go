@@ -13,6 +13,12 @@
 - `server/server.go`: `New` asigna el `TLSConfig`; `Start` usa `ListenAndServeTLS("", "")` o `ListenAndServe()` y registra `esquema` (`http`/`https`) y la huella. `signal.Notify` se registra antes de escuchar y se libera con `signal.Stop` al salir.
 - `server/tls_test.go` (nuevo): `/ready` por HTTPS con validación del SAN, TLS 1.1 rechazado y TLS 1.2 aceptado, `/health` por HTTP sin variable, apagado con SIGTERM en ambos modos, valores de la variable, valor inválido que no escucha, y certificado sin `SERVICE_NAME`.
 
+**Señales:** `signal.Notify` se registra antes de escuchar y se libera con `signal.Stop` al terminar `Start`. Efecto para los servicios sin otro manejador de señales: un segundo SIGTERM durante la limpieza posterior a `Start` (cierre de pools, bus, otel) ahora termina el proceso; antes se ignoraba. Los que usan `signal.NotifyContext` (p. ej. `identidad`) no cambian.
+
+**Health checks:** con `HTTPS_ENABLED=true`, el health check del contenedor de ECS y el del target group deben ir por HTTPS sin validar el certificado (`curl -fsk https://…/ready`); `curl http://` falla. Ver README.
+
+**Prueba de TLS 1.1:** el handshake con TLS 1.1 no protege por sí solo la regla de 1.2 (el cliente de Go ya no ofrece 1.1); la protege la aserción sobre `MinVersion` del `tls.Config`.
+
 **Pendiente:** versión `v0.1.19` y su adopción en `core`, `mensajeria`, `realtime` y `procesamiento` (tag lo crea Kiro tras la promoción).
 
 ## 2026-12-21 16:15 — bus/redis: una caída de Redis ya no tumba el `/ready` de los servicios (E0-T13)
