@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 2026-12-22 15:45 — server: HTTPS opcional con certificado autofirmado en memoria (DEC-186, DEV-03)
+
+**Resumen:** con `HTTPS_ENABLED=true`, `server` sirve HTTPS con una llave ECDSA P-256 y un certificado autofirmado de un año, generados al arrancar y solo en memoria (nunca a disco ni al log). `MinVersion` es TLS 1.2. Sin la variable todo sigue en HTTP. El ALB termina TLS y vuelve a cifrar hacia la tarea sin validar el certificado de destino, por eso el autofirmado basta.
+
+**Compatibilidad:** compatible. `New` conserva su firma (no devuelve error); un valor inválido de `HTTPS_ENABLED` o un fallo al generar el certificado se reportan en `Start`, antes de escuchar. Ningún consumidor de las ramas `-d` cambia. Los plazos (`WriteTimeout` incluido) no cambian; el SSE de `realtime` se arregla en ese servicio.
+
+**Valores de `HTTPS_ENABLED`:** vacío o ausente (HTTP), `false` (HTTP), `true` (HTTPS), sin distinguir mayúsculas ni espacios. Cualquier otro (`1`, `yes`, `ture`) hace fallar `Start`: no se usa `config.GetEnvBool` porque ante un valor inválido devuelve el valor por defecto y una tarea mal escrita quedaría en HTTP detrás de un balanceador que espera HTTPS.
+
+**Cambios:**
+- `server/tls.go` (nuevo): `httpsEnabled` y `nuevoTLSConfig` (CN y SAN `localhost`, `127.0.0.1`, `::1` y `SERVICE_NAME` si está definido; `ExtKeyUsage` de servidor; huella SHA-256).
+- `server/server.go`: `New` asigna el `TLSConfig`; `Start` usa `ListenAndServeTLS("", "")` o `ListenAndServe()` y registra `esquema` (`http`/`https`) y la huella. `signal.Notify` se registra antes de escuchar y se libera con `signal.Stop` al salir.
+- `server/tls_test.go` (nuevo): `/ready` por HTTPS con validación del SAN, TLS 1.1 rechazado y TLS 1.2 aceptado, `/health` por HTTP sin variable, apagado con SIGTERM en ambos modos, valores de la variable, valor inválido que no escucha, y certificado sin `SERVICE_NAME`.
+
+**Pendiente:** versión `v0.1.19` y su adopción en `core`, `mensajeria`, `realtime` y `procesamiento` (tag lo crea Kiro tras la promoción).
+
 ## 2026-12-21 16:15 — bus/redis: una caída de Redis ya no tumba el `/ready` de los servicios (E0-T13)
 
 **Resumen:** `Ready` del suscriptor de la difusión hacía `PING` a Redis en cada sondeo. Los reconstructores de **revocación** de `bff`, `operacion` y `mensajeria` delegan en él una vez convergidos (los de alcance, incluido el de `reportes`, se suscriben por la cola durable `Subscriber.Subscribe` y no dependen de Redis), así que con Redis caído `/ready` daba 503 en todas las réplicas y el balanceador las retiraba justo cuando el fallback a identidad (ADR 26 §5) debía atender. Ahora `Ready` falla solo hasta que Redis confirma la primera suscripción y desde entonces reporta sano, aunque Redis se caiga. La degradación la expresa la frescura por latido (15 s sin señal, cada petición consulta a identidad, fail-closed). Además `Ready` ya no toca la red: con un Redis lento (conexión abierta sin respuesta) tardaba hasta el `ReadTimeout` del cliente (5 s medidos en la prueba).
