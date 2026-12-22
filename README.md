@@ -1,10 +1,10 @@
 # pf-pkg-platform-go
 
-Plantilla de servicio compartida para los microservicios de AI27 (V1).
+Plantilla de servicio compartida para los microservicios de Argos (AI27). Módulo Go `github.com/AI27-Tech/pf-pkg-platform-go` (Go 1.27), versionado por tags `v0.1.N`.
 
 ## Qué es y por qué existe
 
-AI27 tiene siete módulos de backend (`bff`, `identidad`, `operacion`, `catalogos`, `reportes`, `mensajeria`, `realtime`). Sin un sustrato común, cada módulo re-inventaría arranque, configuración, pools de BD, logging, health checks, acceso a datos, workers y bus. `platform-go` es ese sustrato: un solo paquete Go que todos importan, para que los módulos se concentren en lógica de negocio.
+Argos tiene ocho módulos de backend (`bff`, `identidad`, `operacion`, `catalogos`, `reportes`, `mensajeria`, `realtime` y `procesamiento`). Sin un sustrato común, cada módulo re-inventaría arranque, configuración, pools de BD, logging, health checks, acceso a datos, workers y bus. `platform-go` es ese sustrato: un solo paquete Go que todos importan, para que los módulos se concentren en lógica de negocio.
 
 **No conoce ningún dominio de negocio** — nada de `viaje`, `conversacion`, `custodio` ni similares. Si algo de este paquete empieza a necesitar saber qué es un "viaje", no pertenece aquí.
 
@@ -13,7 +13,7 @@ AI27 tiene siete módulos de backend (`bff`, `identidad`, `operacion`, `catalogo
 Un módulo de negocio importa `platform-go` y usa sus componentes. El ciclo de vida típico es:
 
 ```
-1. config.Load()          → Lee env vars, valida que existan (fail-fast)
+1. config.Load(vars...)  → Lee env vars; falla al arrancar si falta alguna que el módulo declara requerida
 2. pgxpool.New()          → Crea un pool de Postgres por rol de BD
 3. auth.NewVerifier()     → Configura verificación JWT con el JWKS del IdP interno
 4. server.New()           → Crea el servidor HTTP con /health y /ready
@@ -32,12 +32,16 @@ Cada paso es opcional — un módulo puede usar solo lo que necesite. Por ejempl
 platform-go/
 ├── config/        ← Carga de variables de entorno con validación
 │                     Todas las config vienen de env vars, nunca de archivos
-│                     ni valores hardcodeados. Si falta una requerida, el
-│                     servicio no arranca.
+│                     ni valores hardcodeados. Solo HTTP_ADDR (default :8080) y
+│                     SERVICE_NAME (default "unknown") tienen valor por defecto;
+│                     DATABASE_URL, REDIS_URL, JWKS_URL y OTEL_EXPORTER_URL son
+│                     opcionales salvo que el módulo las pase a Load(...) como
+│                     requeridas. Si falta una requerida, el servicio no arranca.
+│                     Incluye GetEnvInt, GetEnvDuration y GetEnvBool.
 │
 ├── errors/        ← Taxonomía de errores estable
 │                     Categorías: no_autorizado, no_encontrado, validacion,
-│                     conflicto, degradado, roto, rate_limit.
+│                     conflicto, prohibido, degradado, roto, rate_limit.
 │                     Cada categoría se traduce al mismo HTTP status por
 │                     adaptadores HTTP e in-process (invariante I3).
 │
@@ -45,6 +49,12 @@ platform-go/
 │                     /health = liveness (proceso vivo, siempre 200)
 │                     /ready = readiness (pools OK, dependencias OK)
 │                     Cada servicio registra sus checks de readiness.
+│
+├── migrate/       ← Aplicador de migraciones SQL embebidas por módulo
+│                     Aplicar(ctx, Modulo, ResolverEjecutor): una transacción y
+│                     un advisory lock por módulo (DT-37), en dos fases a través
+│                     de los esquemas (ADR 33). No abre conexiones: el llamador
+│                     decide la credencial (DEC-096).
 │
 ├── pgxpool/       ← Pool de Postgres por rol
 │                     Un pool por rol de BD, nunca compartido entre roles
@@ -66,9 +76,14 @@ platform-go/
 │                     amplia/restringida, venenoso→cuarentena, acuse tras commit,
 │                     reintentos acotados.
 │   ├── bustest/   ← Pruebas de contrato del puerto, reutilizables por adaptador
-│   └── memory/    ← Adaptador en memoria (desarrollo y pruebas, NUNCA producción)
-│   # El adaptador del broker V1 (on-premise) espera a que ADR 32 elija
-│   # componente; no se construye aquí.
+│   ├── memory/    ← Adaptador en memoria (desarrollo y pruebas, NUNCA producción)
+│   ├── nats/      ← Cola durable sobre NATS JetStream y difusión sobre NATS core
+│   ├── aws/       ← Cola durable sobre SNS FIFO + SQS FIFO (ADR 37)
+│   ├── redis/     ← Difusión a todas las réplicas por Redis pub/sub
+│   └── driver/    ← Elige el adaptador al arrancar según BUS_DRIVER y entrega
+│                     los tres puertos (ver «Elegir el bus al arrancar»)
+│   # bus también aporta NuevoReemisor (durable → difusión) y
+│   # NuevoEmisorHeartbeat (latido de la difusión), ambos como worker.Worker.
 │
 ├── inbox/         ← Deduplicación idempotente de eventos consumidos
 │                     InboxDDL + Registrar(tx, evento_id): el consumidor registra
@@ -111,6 +126,12 @@ platform-go/
 │                     drenado de conexiones (30s timeout).
 │                     Expone Mux() para que el módulo registre sus rutas.
 │
+├── cmd/ejemplo/api/  ← Raíz de composición mínima de ejemplo (config, OTel,
+│                        servidor con /health y /ready, ruta /api/v1/ping).
+│                        Es el punto de partida que un servicio nuevo copia.
+│
+├── internal/dbtest/  ← Ayudante de las pruebas de integración con Postgres
+│
 ├── tools/arch-test/   ← Verificador del grafo de arquitectura (ADR 17, E0-T6)
 │                         Única copia del grafo (reglas.yaml embebido). Cada repo
 │                         lo corre con `go run .../tools/arch-test@<version>`.
@@ -123,9 +144,9 @@ platform-go/
 
 - **No tiene lógica de negocio** — no sabe qué es un viaje o una incidencia.
 - **No arranca workers por su cuenta** — aporta `worker`, `outbox.Relay` y los consumidores del bus como piezas reutilizables; cada raíz de composición decide arrancarlos con `worker.RunGroup`.
-- **No fija el transporte del bus** — define el puerto `bus` y sus garantías (ADR 29). El broker V1 es on-premise y su producto lo elige ADR 32 (en *Propuesta*); el adaptador concreto vive aparte y no se construye hasta entonces. En desarrollo y pruebas se usa `bus/memory`.
+- **No fija el transporte del bus** — define el puerto `bus` y sus garantías (ADR 29) y trae adaptadores intercambiables (`bus/nats`, `bus/aws`, `bus/redis`, `bus/memory`). El transporte lo elige cada despliegue con `BUS_DRIVER` (ADR 37 vuelve a SNS FIFO + SQS FIFO y Redis para la difusión; ADR 32 on-premise quedó reemplazado). En desarrollo y pruebas se usa `bus/memory`.
 - **No conoce el dominio del bus** — el módulo inyecta un `bus.Registry` (generado del registro de tipos del contrato) con los tipos válidos y la clave de orden.
-- **No administra schemas de BD** — las migraciones son de cada módulo (incluye `outbox.OutboxDDL` e `inbox.InboxDDL` como referencia).
+- **No administra schemas de BD** — las migraciones son de cada módulo (incluye `outbox.OutboxDDL` e `inbox.InboxDDL` como referencia); `migrate` solo las ejecuta.
 - **No genera clientes HTTP** — eso es de `pf-pkg-contracts`.
 
 ## Ejemplo: arrancar un módulo
@@ -144,6 +165,7 @@ import (
 )
 
 func main() {
+    // Pasa a Load las variables que ESTE módulo exige (ej. config.EnvDatabaseURL).
     cfg, err := config.Load()
     if err != nil {
         slog.Error("config failed", "error", err)
@@ -155,6 +177,8 @@ func main() {
     // Registrar check de readiness (ejemplo: verificar BD).
     // srv.Registry().RegisterCheck("postgres", pool.CheckFunc())
 
+    // Rutas del módulo: srv.Mux().Handle("/api/v1/...", handler)
+
     srv.MarkReady()
     if err := srv.Start(context.Background()); err != nil {
         slog.Error("server stopped", "error", err)
@@ -163,15 +187,15 @@ func main() {
 }
 ```
 
+El repo trae un ejemplo ejecutable de esa forma (`cmd/ejemplo/api`):
+
 ```bash
-DATABASE_URL="postgres://user:pass@localhost/mydb" \
-REDIS_URL="redis://localhost:6379" \
-SERVICE_NAME="operacion" \
-go run .
+SERVICE_NAME=ejemplo HTTP_ADDR=:8080 go run ./cmd/ejemplo/api
 
 # En otra terminal:
-curl http://localhost:8080/health   # → {"status":"ok"}
-curl http://localhost:8080/ready   # → {"status":"ok"} o {"status":"not_ready"}
+curl http://localhost:8080/health        # → {"status":"ok"}
+curl http://localhost:8080/ready         # → {"status":"ok"} o {"status":"not_ready"} (503)
+curl http://localhost:8080/api/v1/ping   # → {"pong":true}
 ```
 
 ### HTTPS hasta la tarea (`HTTPS_ENABLED`, DEC-186)
@@ -187,21 +211,22 @@ curl -k https://localhost:8080/health
 
 ## Topología V1
 
-Ver `docs/adr/0017-topologia-de-despliegue-v1.md` y, para la forma multi-repo
-compartida (un repo por módulo, tres deployables), `00-indice.md` del scaffold.
+Ver `docs/adr/0017-topologia-de-despliegue-v1.md` y
+`docs/arquitectura/repo-convention.md` del workspace de producto (`ai-27`).
 
-Tres deployables en V1. Cada raíz de composición vive en su propio repo
+Tres deployables en V1, más `tracking` (V2, DEC-159). Cada raíz de composición vive en su propio repo
 (`pf-svc-core`, `pf-svc-mensajeria`, `pf-svc-realtime`) y compila su `cmd/`
 importando `platform-go`; aquí **no** viven esos `cmd/` (este repo es la
 plantilla, no una raíz).
 
 | Deployable | Repo de la raíz | Módulos incluidos |
 |---|---|---|
-| `core` | `pf-svc-core` | bff + identidad + operacion + catalogos + reportes |
+| `core` | `pf-svc-core` | bff + identidad + operacion + catalogos + reportes + mensajeria (co-ubicada en `core`; también tiene su `cmd/mensajeria`) |
 | `mensajeria` | `pf-svc-mensajeria` | mensajeria |
 | `realtime` | `pf-svc-realtime` | realtime |
+| `tracking` (V2) | `pf-svc-procesamiento` | procesamiento (y `ingest`) |
 
-Cada módulo conserva su propio `go.mod` y compila de forma independiente (invariante I5). En producción, los cinco módulos de `core` viven dentro de su raíz de composición.
+Cada módulo conserva su propio `go.mod` y compila de forma independiente (invariante I5). En producción, los seis módulos de `core` viven dentro de su raíz de composición.
 
 ### arch-test — verificación del grafo
 
@@ -213,9 +238,9 @@ go run github.com/AI27-Tech/pf-pkg-platform-go/tools/arch-test@<version>
 ```
 
 Verifica que ningún `pf-svc-*` requiera otro `pf-svc-*` (salvo `pf-svc-core`),
-que cada módulo solo importe los clientes generados de sus aristas declaradas,
-que el grafo sea acíclico y la regla de la raíz de composición. Un módulo fuera
-del grafo falla.
+que cada módulo solo importe los clientes generados de sus aristas declaradas
+(también contra los imports reales, con `go list -deps`), que el grafo sea
+acíclico y la regla de la raíz de composición. Un módulo fuera del grafo falla.
 
 ### Imagen Docker
 
@@ -241,8 +266,13 @@ DOCKER_BUILDKIT=1 docker build \
 ```bash
 go build ./...    # compila
 go vet ./...      # sin warnings
-go test ./...     # tests unitarios
+go test ./...     # tests unitarios (CI usa `go test -race ./...`)
 ```
+
+CI (`.github/workflows/ci.yml`, ramas `pf-platform-m/-d/-q`) corre `build-test`
+(build, vet y tests con Postgres 16), `arch-test` (pruebas de la herramienta y un
+humo que debe fallar sobre este repo) y `docker` (build de `templates/Dockerfile`
+con `CMD_PATH=./cmd/ejemplo/api`).
 
 Para tests de integración se necesita Postgres corriendo. Los tests que lo
 requieren se **saltan** (`t.Skip`) cuando `PLATFORM_GO_TEST_DB` no está
@@ -253,6 +283,10 @@ y `CREATE SCHEMA` (crean roles/schemas efímeros que se limpian al terminar):
 ```bash
 PLATFORM_GO_TEST_DB="postgres:///postgres" go test ./...
 ```
+
+Las pruebas de los adaptadores contra servicios reales (Redis, NATS, AWS) llevan
+etiqueta de build o variables propias y no corren en `go test ./...`; ver los
+archivos `*_integration_test.go` y los de `bus/` para cómo activarlas.
 
 Cubren: aislamiento por schema (`permission denied for schema`), supervivencia
 de la outbox a un reinicio, y propagación de traza HTTP → outbox.
@@ -284,13 +318,12 @@ fila, así que el trazo de la petición HTTP continúa hasta el evento. La tabla
 crea con `outbox.OutboxDDL` desde las migraciones de cada módulo (este paquete
 no administra schemas).
 
-La raíz arranca el relay y los consumidores durables como workers. El bus
-concreto en desarrollo es `bus/memory`; en producción, el adaptador del broker
-(en espera de ADR 32). El `bus.Registry` lo inyecta el módulo desde el registro
-de tipos generado del contrato:
+La raíz arranca el relay y los consumidores durables como workers. El
+`bus.Registry` lo inyecta el módulo desde el registro de tipos generado del
+contrato. En desarrollo el bus es `bus/memory`:
 
 ```go
-b := memory.Nuevo(registryDelModulo, memory.Opciones{})      // dev; prod: adaptador del broker
+b := memory.Nuevo(registryDelModulo, memory.Opciones{})
 relay := outbox.NewRelay("outbox-relay:operacion", pool, b, outbox.RelayOpciones{})
 
 consumidor, _ := b.Subscribe("operacion", bus.SensibilidadAmplia, nil, handler)
@@ -302,3 +335,23 @@ _ = worker.RunGroup(ctx, srv.Registry(), relay, consumidor)
 El consumidor usa `inbox.Registrar` dentro de la transacción que aplica el
 efecto para que un reentrega no produzca un segundo efecto (idempotencia por
 `EventoID`).
+
+## Elegir el bus al arrancar (`bus/driver`)
+
+`driver.Abrir(ctx, registry, os.Getenv)` lee `BUS_DRIVER` y devuelve los tres
+puertos (`Publisher`, `Subscriber`, `Broadcaster`) más una función de cierre. Falla
+al arrancar si el transporte no responde o falta configuración, y lista todo lo
+que falta de una vez.
+
+| Variable | Cuándo | Qué es |
+|---|---|---|
+| `BUS_DRIVER` | siempre | `nats` (default), `aws` o `memory` (solo desarrollo y pruebas) |
+| `NATS_URL` | `nats` | URL del broker |
+| `BUS_AWS_TEMA_AMPLIA` | `aws` | ARN del tema SNS FIFO de la superficie amplia |
+| `BUS_AWS_TEMA_RESTRINGIDA` | `aws` | ARN del tema SNS FIFO de la superficie restringida |
+| `BUS_AWS_COLAS` | `aws` | JSON `{"<consumidor>": {"url": "...", "dlq_url": "..."}}` (máx. 64 KiB) |
+| `REDIS_URL` | `aws` | Redis de la difusión a las réplicas (no se pide con `driver.SinDifusion()`) |
+
+Con `aws`, credenciales y región salen de la cadena estándar de AWS. Un servicio
+que solo usa el bus durable y nunca difunde (como `tracking`) pasa
+`driver.SinDifusion()`: `Puertos.Broadcaster` queda en `nil`.
