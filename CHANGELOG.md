@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## 2026-12-22 15:45 — server: HTTPS opcional con certificado autofirmado en memoria (DEC-186, DEV-03)
+
+**Resumen:** con `HTTPS_ENABLED=true`, `server` sirve HTTPS con una llave ECDSA P-256 y un certificado autofirmado de un año, generados al arrancar y solo en memoria (nunca a disco ni al log). `MinVersion` es TLS 1.2. Sin la variable todo sigue en HTTP. El ALB termina TLS y vuelve a cifrar hacia la tarea sin validar el certificado de destino, por eso el autofirmado basta.
+
+**Compatibilidad:** compatible. `New` conserva su firma (no devuelve error); un valor inválido de `HTTPS_ENABLED` o un fallo al generar el certificado se reportan en `Start`, antes de escuchar. Ningún consumidor de las ramas `-d` cambia. Los plazos (`WriteTimeout` incluido) no cambian; el SSE de `realtime` se arregla en ese servicio.
+
+**Valores de `HTTPS_ENABLED`:** vacío o ausente (HTTP), `false` (HTTP), `true` (HTTPS), sin distinguir mayúsculas ni espacios. Cualquier otro (`1`, `yes`, `ture`) hace fallar `Start`: no se usa `config.GetEnvBool` porque ante un valor inválido devuelve el valor por defecto y una tarea mal escrita quedaría en HTTP detrás de un balanceador que espera HTTPS.
+
+**Cambios:**
+- `server/tls.go` (nuevo): `httpsEnabled` y `nuevoTLSConfig` (CN y SAN `localhost`, `127.0.0.1`, `::1` y `SERVICE_NAME` si está definido; `ExtKeyUsage` de servidor; huella SHA-256).
+- `server/server.go`: `New` asigna el `TLSConfig`; `Start` usa `ListenAndServeTLS("", "")` o `ListenAndServe()` y registra `esquema` (`http`/`https`) y la huella. `signal.Notify` se registra antes de escuchar y se libera con `signal.Stop` al salir.
+- `server/tls_test.go` (nuevo): `/ready` por HTTPS con validación del SAN, TLS 1.1 rechazado y TLS 1.2 aceptado, `/health` por HTTP sin variable, apagado con SIGTERM en ambos modos, valores de la variable, valor inválido que no escucha, y certificado sin `SERVICE_NAME`.
+
+**Señales:** `signal.Notify` se registra antes de escuchar y se libera con `signal.Stop` al terminar `Start`. Efecto para los servicios sin otro manejador de señales: un segundo SIGTERM durante la limpieza posterior a `Start` (cierre de pools, bus, otel) ahora termina el proceso; antes se ignoraba. Los que usan `signal.NotifyContext` (p. ej. `identidad`) no cambian.
+
+**Health checks:** con `HTTPS_ENABLED=true`, el health check del contenedor de ECS y el del target group deben ir por HTTPS sin validar el certificado (`curl -fsk https://…/ready`); `curl http://` falla. Ver README.
+
+**Prueba de TLS 1.1:** el handshake con TLS 1.1 no protege por sí solo la regla de 1.2 (el cliente de Go ya no ofrece 1.1); la protege la aserción sobre `MinVersion` del `tls.Config`.
+
+**Pendiente:** versión `v0.1.19` y su adopción en `core`, `mensajeria`, `realtime` y `procesamiento` (tag lo crea Kiro tras la promoción).
 ## 2026-12-21 [docs] — README al día con el estado de `-d`
 
 **Resumen:** El README no mencionaba `bus/nats`, `bus/aws`, `bus/redis`, `bus/driver`, `migrate` ni `cmd/ejemplo`, decía que el adaptador del bus no existía y describía la configuración de forma imprecisa.

@@ -25,6 +25,10 @@ type Server struct {
 	registry   *health.Registry
 	logger     *slog.Logger
 	addr       string
+	// initErr es un fallo de configuración HTTPS; New no devuelve error (API
+	// existente), así que Start lo reporta antes de escuchar.
+	initErr     error
+	fingerprint string
 }
 
 // Option configura el servidor.
@@ -75,6 +79,13 @@ func New(addr string, opts ...Option) *Server {
 		IdleTimeout:  120 * time.Second,
 	}
 
+	// HTTPS opcional (DEC-186): certificado autofirmado en memoria.
+	if on, err := httpsEnabled(); err != nil {
+		s.initErr = err
+	} else if on {
+		s.httpServer.TLSConfig, s.fingerprint, s.initErr = nuevoTLSConfig()
+	}
+
 	return s
 }
 
@@ -96,20 +107,32 @@ func (s *Server) Logger() *slog.Logger {
 // Start empieza a escuchar y bloquea hasta recibir una señal de apagado.
 // Realiza un apagado ordenado con un timeout configurable.
 func (s *Server) Start(ctx context.Context) error {
+	if s.initErr != nil {
+		return s.initErr
+	}
+
 	// Canal para errores del servidor.
 	errCh := make(chan error, 1)
 
+	// Registrar las señales antes de escuchar: una señal temprana no se pierde.
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
+
 	// Iniciar el servidor en una goroutine.
 	go func() {
-		s.logger.Info("servidor iniciando", slog.String("addr", s.addr))
-		if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if s.httpServer.TLSConfig != nil {
+			s.logger.Info("servidor iniciando", slog.String("addr", s.addr), slog.String("esquema", "https"), slog.String("huella_sha256", s.fingerprint))
+			err = s.httpServer.ListenAndServeTLS("", "") // el certificado va en TLSConfig
+		} else {
+			s.logger.Info("servidor iniciando", slog.String("addr", s.addr), slog.String("esquema", "http"))
+			err = s.httpServer.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
-
-	// Esperar señal de interrupción.
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
 	select {
 	case err := <-errCh:
