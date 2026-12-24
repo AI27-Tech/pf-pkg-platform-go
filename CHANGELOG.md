@@ -11,6 +11,11 @@
 - `auth/jwt_test.go`: `TestVerifyToken_AudienciasYTokenUse` con tokens firmados de prueba: acepta el access token de cada cliente permitido (con y sin `aud`); rechaza el ID token, el token sin `token_use`, el de otro cliente, `aud` ajena con `client_id` permitido, el que no trae ni `aud` ni `client_id`, `iss` ajeno o ausente, el vencido y cualquiera con la lista vacía; los tokens de Keycloak siguen pasando con su configuración actual, con `ConEmisor` y dentro de una lista.
 - `README.md`: línea de `auth`.
 
+**Endurecimiento tras la revisión semántica** (`.scratch/semantic-review/platform-80.md` del workspace):
+- Un token con `token_use` distinto de `access` (el ID token de Cognito) se rechaza siempre, con o sin `ConTokenUseAccess`. Keycloak no emite `token_use`, así que no le afecta.
+- El respaldo a `client_id` cuando no hay `aud` solo existe con `ConTokenUseAccess`. Sin la opción, un token sin `aud` se rechaza como antes.
+- `ConEmisor("")` rechaza todo token, igual que la lista de audiencias vacía. Antes no revisaba nada y no avisaba.
+
 **Pendiente:** versión nueva y su adopción en `core`, `mensajeria`, `realtime`, `procesamiento` (`tracking`) y `bff`. Con Cognito cada uno debe pasar `ConTokenUseAccess()` y `ConEmisor(JWT_ISSUER)`; `core` y `mensajeria` pueden quitar entonces su `verificadorConEmisor`. Elegir las audiencias espera D-2.
 
 ## 2026-12-22 15:45 — server: HTTPS opcional con certificado autofirmado en memoria (DEC-186, DEV-03)

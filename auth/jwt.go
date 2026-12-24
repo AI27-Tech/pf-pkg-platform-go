@@ -86,11 +86,14 @@ type Verifier struct {
 	ttl         time.Duration
 
 	// allowedAudiences son las audiencias técnicas permitidas: el token pasa si
-	// su `aud` (o, sin `aud`, su `client_id`) es una de ellas. Vacía rechaza todo.
+	// su `aud` es una de ellas (o, solo con ConTokenUseAccess y sin `aud`, su
+	// `client_id`). Vacía rechaza todo.
 	allowedAudiences []string
 
-	// issuer es el `iss` exigido. Vacío no lo verifica (ConEmisor).
-	issuer string
+	// issuer es el `iss` exigido por ConEmisor; issuerSet dice si se pidió.
+	// Pedido y vacío rechaza todo: una variable sin llenar no apaga la revisión.
+	issuer    string
+	issuerSet bool
 
 	// requireAccessToken exige `token_use = access` (ConTokenUseAccess).
 	requireAccessToken bool
@@ -140,16 +143,19 @@ func ConCacheVerificacion(max int) Opcion {
 }
 
 // ConEmisor exige que el claim `iss` del token sea exactamente iss (p. ej. el
-// valor de JWT_ISSUER). Con iss vacío no se verifica el emisor, igual que sin
-// la opción: quien la use debe exigir la variable al arrancar.
+// valor de JWT_ISSUER). Con iss vacío se rechaza todo token (fallo cerrado,
+// como la lista de audiencias vacía): una variable sin llenar no apaga la
+// revisión del emisor sin avisar.
 func ConEmisor(iss string) Opcion {
-	return func(v *Verifier) { v.issuer = iss }
+	return func(v *Verifier) { v.issuer, v.issuerSet = iss, true }
 }
 
-// ConTokenUseAccess exige el claim `token_use = access` y rechaza el token que
-// no lo trae o trae otro valor (p. ej. `id`). Sirve para IdP que firman con la
-// misma clave el ID token y el access token y les ponen el mismo cliente
-// (DEC-188 #2). Es explícita: un IdP que no emite `token_use` rechazaría todo.
+// ConTokenUseAccess exige que el token traiga `token_use = access`. Sin la
+// opción, un token que trae `token_use` con otro valor (p. ej. el ID token de
+// Cognito) se rechaza igual; la opción además rechaza el que no lo trae y
+// permite identificar al cliente por `client_id` cuando no hay `aud`
+// (DEC-188 #2). Es explícita: un IdP que no emite `token_use` (Keycloak)
+// rechazaría todo.
 func ConTokenUseAccess() Opcion {
 	return func(v *Verifier) { v.requireAccessToken = true }
 }
@@ -410,6 +416,9 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 		kid string
 		pub *rsa.PublicKey
 	)
+	if v.issuerSet && v.issuer == "" {
+		return nil, entradaVerificada{}, fmt.Errorf("auth: emisor exigido sin configurar")
+	}
 	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodRSA); !ok {
 			return nil, fmt.Errorf("auth: método de firma inesperado %v", t.Header["alg"])
@@ -428,8 +437,7 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 		}
 		return pub, nil
 	},
-		jwt.WithExpirationRequired(),
-		jwt.WithIssuer(v.issuer), // vacío no verifica
+		v.parserOptions()...,
 	)
 	if err != nil {
 		return nil, entradaVerificada{}, fmt.Errorf("auth: verificar token: %w", err)
@@ -446,10 +454,8 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 	if err := v.checkAudience(mapClaims); err != nil {
 		return nil, entradaVerificada{}, err
 	}
-	if v.requireAccessToken {
-		if tu, _ := mapClaims["token_use"].(string); tu != "access" {
-			return nil, entradaVerificada{}, fmt.Errorf("auth: token_use %q, se exige access", tu)
-		}
+	if err := v.checkTokenUse(mapClaims); err != nil {
+		return nil, entradaVerificada{}, err
 	}
 
 	claims := &Claims{
@@ -495,15 +501,16 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 	return claims, entradaVerificada{claims: claims, kid: kid, pub: pub, exp: exp.Time}, nil
 }
 
-// checkAudience exige que alguna audiencia del token esté permitida. Sin `aud`,
-// se compara `client_id` (RFC 9068): hay access tokens que identifican al
-// cliente solo ahí. Un token con `aud` no se rescata por su `client_id`.
+// checkAudience exige que alguna audiencia del token esté permitida. Sin `aud`
+// y solo con ConTokenUseAccess, se compara `client_id` (RFC 9068): hay access
+// tokens que identifican al cliente solo ahí. Un token con `aud` no se rescata
+// por su `client_id`, y sin la opción el respaldo no existe (Keycloak).
 func (v *Verifier) checkAudience(c jwt.MapClaims) error {
 	aud, err := c.GetAudience()
 	if err != nil {
 		return fmt.Errorf("auth: claim aud inválido: %w", err)
 	}
-	if len(aud) == 0 {
+	if len(aud) == 0 && v.requireAccessToken {
 		if cid, _ := c["client_id"].(string); cid != "" {
 			aud = jwt.ClaimStrings{cid}
 		}
@@ -618,4 +625,30 @@ func parseRSAPublicKey(n, e string) (*rsa.PublicKey, error) {
 	pubKey.E = bytesToInt(eBytes)
 
 	return pubKey, nil
+}
+
+// parserOptions arma las opciones del parser. El emisor solo se revisa si se
+// pidió con ConEmisor (el caso vacío lo corta antes VerifyToken).
+func (v *Verifier) parserOptions() []jwt.ParserOption {
+	opts := []jwt.ParserOption{jwt.WithExpirationRequired()}
+	if v.issuerSet {
+		opts = append(opts, jwt.WithIssuer(v.issuer))
+	}
+	return opts
+}
+
+// checkTokenUse rechaza siempre un `token_use` presente distinto de `access`
+// (el ID token nunca autoriza) y, con ConTokenUseAccess, también su ausencia.
+func (v *Verifier) checkTokenUse(c jwt.MapClaims) error {
+	raw, presente := c["token_use"]
+	if !presente {
+		if v.requireAccessToken {
+			return fmt.Errorf("auth: token sin token_use, se exige access")
+		}
+		return nil
+	}
+	if tu, _ := raw.(string); tu != "access" {
+		return fmt.Errorf("auth: token_use %v, se exige access", raw)
+	}
+	return nil
 }

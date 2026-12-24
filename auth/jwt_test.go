@@ -604,6 +604,29 @@ func TestVerifyToken_AudienciasYTokenUse(t *testing.T) {
 			return c
 		}, true},
 		{"token de Keycloak con aud en lista de varias", NewVerifier(srv.URL, testAudiencias+","+testAud, time.Minute), claimsBase, true},
+		// Endurecimiento tras la revisión semántica (.scratch/semantic-review/platform-80.md).
+		{"sin ConTokenUseAccess no hay respaldo a client_id", NewVerifier(srv.URL, testAudiencias, time.Minute), func() jwt.MapClaims {
+			c := claimsBase()
+			delete(c, "aud")
+			c["client_id"] = testClientA
+			return c
+		}, false},
+		{"ID token rechazado aunque no se pida ConTokenUseAccess", NewVerifier(srv.URL, testClientB, time.Minute), func() jwt.MapClaims { return idToken }, false},
+		{"token_use que no es texto", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			c["token_use"] = []string{"access"}
+			return c
+		}, false},
+		{"aud vacía como lista con client_id permitido", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			c["aud"] = []string{}
+			return c
+		}, true},
+		{"ConEmisor vacío rechaza todo", NewVerifier(srv.URL, testAud, time.Minute, ConEmisor("")), func() jwt.MapClaims {
+			c := claimsBase()
+			c["iss"] = ""
+			return c
+		}, false},
 	}
 	for _, tc := range casos {
 		t.Run(tc.nombre, func(t *testing.T) {
