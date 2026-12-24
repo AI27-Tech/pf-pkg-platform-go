@@ -101,7 +101,10 @@ platform-go/
 │                     emisor se inyectan). Refresco proactivo antes del TTL con
 │                     jitter (DEC-056) y gracia de 30 s de respaldo; fallo cerrado
 │                     sin claves usables. Separa Audience (claim técnico `aud`) de
-│                     Audiencia (dominio Cliente|Interno). Recuerda los tokens
+│                     Audiencia (dominio Cliente|Interno). La audiencia técnica
+│                     acepta una lista separada por comas; sin `aud` se compara
+│                     `client_id`. `ConEmisor` exige `iss` y `ConTokenUseAccess`
+│                     exige `token_use = access` (E4-T12). Recuerda los tokens
 │                     ya verificados hasta su `exp` (SHA-256 del token, 10 000
 │                     entradas; `ConCacheVerificacion(0)` la apaga). Una entrada
 │                     solo vale si la misma clave sigue en el JWKS bajo su kid y la
