@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,7 +46,8 @@ type Claims struct {
 	// TenantID es el identificador del tenant/organización.
 	TenantID string
 	// Audience es el claim técnico `aud` del JWT. NO autoriza nada (DEC-054);
-	// se verifica contra la audiencia esperada, pero no decide portal ni datos.
+	// se verifica contra las audiencias permitidas, pero no decide portal ni
+	// datos. Vacío si el token no trae `aud` y pasó por `client_id`.
 	Audience string
 	// Audiencia es el valor de dominio (Cliente | Interno) leído de un claim
 	// personalizado. Es lo que decide portal y datos.
@@ -83,8 +85,15 @@ type Verifier struct {
 	cacheExpiry time.Time
 	ttl         time.Duration
 
-	// expectedAudience es la audiencia técnica (`aud`) que todo token debe cumplir.
-	expectedAudience string
+	// allowedAudiences son las audiencias técnicas permitidas: el token pasa si
+	// su `aud` (o, sin `aud`, su `client_id`) es una de ellas. Vacía rechaza todo.
+	allowedAudiences []string
+
+	// issuer es el `iss` exigido. Vacío no lo verifica (ConEmisor).
+	issuer string
+
+	// requireAccessToken exige `token_use = access` (ConTokenUseAccess).
+	requireAccessToken bool
 
 	// audienciaClaim es el nombre del claim personalizado que lleva la Audiencia
 	// de dominio. Si está vacío, se usa "audiencia".
@@ -130,10 +139,29 @@ func ConCacheVerificacion(max int) Opcion {
 	}
 }
 
+// ConEmisor exige que el claim `iss` del token sea exactamente iss (p. ej. el
+// valor de JWT_ISSUER). Con iss vacío no se verifica el emisor, igual que sin
+// la opción: quien la use debe exigir la variable al arrancar.
+func ConEmisor(iss string) Opcion {
+	return func(v *Verifier) { v.issuer = iss }
+}
+
+// ConTokenUseAccess exige el claim `token_use = access` y rechaza el token que
+// no lo trae o trae otro valor (p. ej. `id`). Sirve para IdP que firman con la
+// misma clave el ID token y el access token y les ponen el mismo cliente
+// (DEC-188 #2). Es explícita: un IdP que no emite `token_use` rechazaría todo.
+func ConTokenUseAccess() Opcion {
+	return func(v *Verifier) { v.requireAccessToken = true }
+}
+
 // NewVerifier crea un verificador JWT que obtiene claves de la JWKS URL dada.
 // Las claves se cachean por el TTL dado y se refrescan proactivamente antes de
 // vencer (DEC-056). Si el JWKS es inalcanzable y la caché venció hace más de
 // 30 s, la verificación falla (fallo cerrado).
+//
+// expectedAudience es una audiencia técnica o varias separadas por comas
+// (p. ej. el valor crudo de JWT_AUDIENCE); se ignoran espacios y elementos
+// vacíos. Sin ningún valor, todo token se rechaza (fallo cerrado).
 func NewVerifier(jwksURL, expectedAudience string, ttl time.Duration, opts ...Opcion) *Verifier {
 	if ttl == 0 {
 		ttl = 10 * time.Minute
@@ -145,7 +173,7 @@ func NewVerifier(jwksURL, expectedAudience string, ttl time.Duration, opts ...Op
 		},
 		cachedKeys:       make(map[string]*rsa.PublicKey),
 		ttl:              ttl,
-		expectedAudience: expectedAudience,
+		allowedAudiences: splitAudiences(expectedAudience),
 		audienciaClaim:   "audiencia",
 		detener:          make(chan struct{}),
 		verificados:      nuevaCacheVerificados(MaxTokensVerificadosPorOmision),
@@ -154,6 +182,17 @@ func NewVerifier(jwksURL, expectedAudience string, ttl time.Duration, opts ...Op
 		o(v)
 	}
 	return v
+}
+
+// splitAudiences parte la lista separada por comas, sin espacios ni vacíos.
+func splitAudiences(s string) []string {
+	var out []string
+	for _, a := range strings.Split(s, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // IniciarRefrescoProactivo arranca una goroutine que refresca el JWKS antes de
@@ -320,7 +359,8 @@ func (v *Verifier) getKeys(ctx context.Context) (map[string]*rsa.PublicKey, erro
 }
 
 // VerifyToken parsea y verifica una cadena JWT, devolviendo los claims extraídos.
-// Verifica: firma (contra JWKS), expiración y audiencia técnica.
+// Verifica: firma (contra JWKS), expiración y audiencia técnica; además el
+// emisor con ConEmisor y `token_use = access` con ConTokenUseAccess.
 //
 // Un token que ya pasó la verificación se recuerda hasta su `exp` (DEC-179 #2):
 // verificar la firma RS256 es el costo fijo más grande de una petición. Una
@@ -389,7 +429,7 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 		return pub, nil
 	},
 		jwt.WithExpirationRequired(),
-		jwt.WithAudience(v.expectedAudience),
+		jwt.WithIssuer(v.issuer), // vacío no verifica
 	)
 	if err != nil {
 		return nil, entradaVerificada{}, fmt.Errorf("auth: verificar token: %w", err)
@@ -402,6 +442,14 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 	mapClaims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
 		return nil, entradaVerificada{}, fmt.Errorf("auth: tipo de claims inválido")
+	}
+	if err := v.checkAudience(mapClaims); err != nil {
+		return nil, entradaVerificada{}, err
+	}
+	if v.requireAccessToken {
+		if tu, _ := mapClaims["token_use"].(string); tu != "access" {
+			return nil, entradaVerificada{}, fmt.Errorf("auth: token_use %q, se exige access", tu)
+		}
 	}
 
 	claims := &Claims{
@@ -445,6 +493,27 @@ func (v *Verifier) verificar(ctx context.Context, tokenString string) (*Claims, 
 	}
 
 	return claims, entradaVerificada{claims: claims, kid: kid, pub: pub, exp: exp.Time}, nil
+}
+
+// checkAudience exige que alguna audiencia del token esté permitida. Sin `aud`,
+// se compara `client_id` (RFC 9068): hay access tokens que identifican al
+// cliente solo ahí. Un token con `aud` no se rescata por su `client_id`.
+func (v *Verifier) checkAudience(c jwt.MapClaims) error {
+	aud, err := c.GetAudience()
+	if err != nil {
+		return fmt.Errorf("auth: claim aud inválido: %w", err)
+	}
+	if len(aud) == 0 {
+		if cid, _ := c["client_id"].(string); cid != "" {
+			aud = jwt.ClaimStrings{cid}
+		}
+	}
+	for _, a := range aud {
+		if slices.Contains(v.allowedAudiences, a) {
+			return nil
+		}
+	}
+	return fmt.Errorf("auth: audiencia técnica no permitida")
 }
 
 // audienciaDesdeRol mapea el rol a la Audiencia de dominio (DEC-054): solo

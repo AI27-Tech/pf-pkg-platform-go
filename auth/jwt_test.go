@@ -518,3 +518,102 @@ func TestRefrescoProactivo_RenuevaAntesDeVencer(t *testing.T) {
 		t.Errorf("verificación tras refresco proactivo debería funcionar: %v", err)
 	}
 }
+
+// Emisor y clientes de prueba con la forma de un user pool (E4-T12): el access
+// token trae `client_id` y `token_use`, no `aud`; el ID token trae `aud`.
+const (
+	testIss        = "https://idp.example.test/pool-1"
+	testClientA    = "cliente-portal"
+	testClientB    = "cliente-panel"
+	testAudiencias = testClientA + ", " + testClientB
+)
+
+// claimsAccess arma un access token sin `aud`, con `client_id` y `token_use`.
+func claimsAccess(clientID string) jwt.MapClaims {
+	c := claimsBase()
+	delete(c, "aud")
+	c["client_id"] = clientID
+	c["token_use"] = "access"
+	c["iss"] = testIss
+	return c
+}
+
+// TestVerifyToken_AudienciasYTokenUse cubre los criterios de E4-T12: varias
+// audiencias permitidas, `client_id` sin `aud`, `token_use = access` y `iss`.
+func TestVerifyToken_AudienciasYTokenUse(t *testing.T) {
+	key := nuevaClave(t)
+	srv, _ := jwksServer(t, testKid, &key.PublicKey)
+	estricto := NewVerifier(srv.URL, testAudiencias, time.Minute, ConTokenUseAccess(), ConEmisor(testIss))
+
+	idToken := claimsBase()
+	idToken["aud"] = testClientB
+	idToken["token_use"] = "id"
+	idToken["iss"] = testIss
+
+	casos := []struct {
+		nombre string
+		v      *Verifier
+		claims func() jwt.MapClaims
+		pasa   bool
+	}{
+		{"access token del primer cliente", estricto, func() jwt.MapClaims { return claimsAccess(testClientA) }, true},
+		{"access token del segundo cliente", estricto, func() jwt.MapClaims { return claimsAccess(testClientB) }, true},
+		{"access token con aud agregado por el trigger", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientB)
+			c["aud"] = testClientB
+			return c
+		}, true},
+		{"ID token del mismo cliente", estricto, func() jwt.MapClaims { return idToken }, false},
+		{"access token sin token_use", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			delete(c, "token_use")
+			return c
+		}, false},
+		{"access token de otro cliente", estricto, func() jwt.MapClaims { return claimsAccess("cliente-ajeno") }, false},
+		{"aud no permitida no se rescata por client_id", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			c["aud"] = "otra-audiencia"
+			return c
+		}, false},
+		{"sin aud ni client_id", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			delete(c, "client_id")
+			return c
+		}, false},
+		{"iss ajeno", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			c["iss"] = "https://idp.example.test/pool-ajeno"
+			return c
+		}, false},
+		{"sin iss", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			delete(c, "iss")
+			return c
+		}, false},
+		{"access token vencido", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			c["exp"] = time.Now().Add(-time.Hour).Unix()
+			return c
+		}, false},
+		{"lista de audiencias vacía rechaza todo", NewVerifier(srv.URL, " , ", time.Minute), func() jwt.MapClaims { return claimsAccess(testClientA) }, false},
+		// Keycloak: sin token_use ni client_id, con su aud de siempre.
+		{"token de Keycloak con su configuración actual", NewVerifier(srv.URL, testAud, time.Minute), claimsBase, true},
+		{"token de Keycloak con ConEmisor", NewVerifier(srv.URL, testAud, time.Minute, ConEmisor(testIss)), func() jwt.MapClaims {
+			c := claimsBase()
+			c["iss"] = testIss
+			return c
+		}, true},
+		{"token de Keycloak con aud en lista de varias", NewVerifier(srv.URL, testAudiencias+","+testAud, time.Minute), claimsBase, true},
+	}
+	for _, tc := range casos {
+		t.Run(tc.nombre, func(t *testing.T) {
+			_, err := tc.v.VerifyToken(context.Background(), firmarToken(t, key, testKid, tc.claims()))
+			if tc.pasa && err != nil {
+				t.Fatalf("debería verificar: %v", err)
+			}
+			if !tc.pasa && err == nil {
+				t.Fatal("no debería verificar")
+			}
+		})
+	}
+}

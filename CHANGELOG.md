@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2026-12-23 23:30 — auth: varias audiencias, `client_id`, `ConTokenUseAccess` y `ConEmisor` (E4-T12, DEC-188 #2)
+
+**Resumen:** el verificador acepta el access token de un user pool de Cognito sin conocer al proveedor. La audiencia técnica de `NewVerifier` acepta una lista separada por comas (`JWT_AUDIENCE=cliente-a,cliente-b`) y el token pasa si su `aud` es cualquiera de ellas; si el token no trae `aud`, se compara su `client_id` (RFC 9068), que es donde el access token de Cognito identifica al cliente. Dos opciones nuevas: `ConTokenUseAccess()` rechaza el token sin `token_use = access` (el ID token trae `aud` igual al cliente y no debe pasar como access token) y `ConEmisor(iss)` exige el `iss`. Sirve para las dos opciones de D-2, que sigue pendiente: un cliente (un valor) o dos (dos valores).
+
+**Compatibilidad:** compatible. `NewVerifier` conserva su firma y un solo valor sin comas se comporta igual que antes; sin las opciones nuevas no cambia nada para Keycloak. Una lista vacía (variable sin definir o solo comas) sigue rechazando todo token, igual que antes con la audiencia vacía. Cambio de comportamiento acotado: un token **sin** `aud` cuyo `client_id` está entre las audiencias permitidas ahora pasa; antes se rechazaba. Un token con `aud` no permitida no se rescata por su `client_id`.
+
+**Cambios:**
+- `auth/jwt.go`: `NewVerifier` parte la audiencia por comas (`splitAudiences`); la verificación de audiencia deja `jwt.WithAudience` y pasa a `checkAudience` (`aud` o, sin `aud`, `client_id`); opciones `ConTokenUseAccess` y `ConEmisor` (`jwt.WithIssuer`, vacío no verifica).
+- `auth/jwt_test.go`: `TestVerifyToken_AudienciasYTokenUse` con tokens firmados de prueba: acepta el access token de cada cliente permitido (con y sin `aud`); rechaza el ID token, el token sin `token_use`, el de otro cliente, `aud` ajena con `client_id` permitido, el que no trae ni `aud` ni `client_id`, `iss` ajeno o ausente, el vencido y cualquiera con la lista vacía; los tokens de Keycloak siguen pasando con su configuración actual, con `ConEmisor` y dentro de una lista.
+- `README.md`: línea de `auth`.
+
+**Pendiente:** versión nueva y su adopción en `core`, `mensajeria`, `realtime`, `procesamiento` (`tracking`) y `bff`. Con Cognito cada uno debe pasar `ConTokenUseAccess()` y `ConEmisor(JWT_ISSUER)`; `core` y `mensajeria` pueden quitar entonces su `verificadorConEmisor`. Elegir las audiencias espera D-2.
+
 ## 2026-12-22 15:45 — server: HTTPS opcional con certificado autofirmado en memoria (DEC-186, DEV-03)
 
 **Resumen:** con `HTTPS_ENABLED=true`, `server` sirve HTTPS con una llave ECDSA P-256 y un certificado autofirmado de un año, generados al arrancar y solo en memoria (nunca a disco ni al log). `MinVersion` es TLS 1.2. Sin la variable todo sigue en HTTP. El ALB termina TLS y vuelve a cifrar hacia la tarea sin validar el certificado de destino, por eso el autofirmado basta.
