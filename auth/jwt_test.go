@@ -622,6 +622,11 @@ func TestVerifyToken_AudienciasYTokenUse(t *testing.T) {
 			c["aud"] = []string{}
 			return c
 		}, true},
+		{"aud vacía como texto no activa el respaldo a client_id", estricto, func() jwt.MapClaims {
+			c := claimsAccess(testClientA)
+			c["aud"] = ""
+			return c
+		}, false},
 		{"ConEmisor vacío rechaza todo", NewVerifier(srv.URL, testAud, time.Minute, ConEmisor("")), func() jwt.MapClaims {
 			c := claimsBase()
 			c["iss"] = ""
